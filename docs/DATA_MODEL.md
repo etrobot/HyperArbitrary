@@ -1,0 +1,221 @@
+# HyperArbitrary 数据模型
+
+## 1. 数据流
+
+```text
+Hyperliquid Info API
+  metaAndAssetCtxs   （单次请求同时返回 universe 与 assetCtxs）
+        |
+        v
+market_snapshots / asset_context_snapshots
+        |
+        +--> market_rankings   （流动性过滤后的研究池）
+        +--> pair discovery
+
+  fundingHistory                    candleSnapshot
+        |                                 |
+        v                                 v
+  funding_history                    hourly_bars
+        |                                 |
+        +---------------> polars normalization -> backtest / paper trading
+```
+
+**`meta` 与 `metaAndAssetCtxs` 不得分两次请求。** `metaAndAssetCtxs` 的第 0 元素已包含完整 `meta`（`universe`、`marginTables`、`collateralToken`），而 `universe` 与 `assetCtxs` 只靠**数组下标**对齐。分两次请求时，若期间发生上架或下架，两份 universe 长度不一致，行情会静默错配到错误的合约上。
+
+## 2. 核心实体
+
+### `schema_meta`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `key` | TEXT PK | 元数据键 |
+| `value` | TEXT | 元数据值 |
+
+必须写入 `schema_version`。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，缺少版本号时本地库结构过期只会表现为运行期的列缺失错误。启动时版本不匹配直接报错，提示迁移或重建。
+
+### `markets`
+
+当前可研究的永续合约元数据。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `symbol` | TEXT PK | Hyperliquid 原始合约名，例如 `BTC` |
+| `market_type` | TEXT | 首版固定为 `perp` |
+| `sz_decimals` | INTEGER | 数量精度 |
+| `max_leverage` | REAL | 最大杠杆 |
+| `margin_table_id` | INTEGER | 保证金表 ID |
+| `is_delisted` | INTEGER | 逻辑下架标记 |
+| `only_isolated` | INTEGER | 仅逐仓标记；此类市场无法参与组合保证金，默认排除出研究池 |
+| `updated_at` | INTEGER | 更新时间戳 |
+
+### `market_snapshots`
+
+每次取得 `metaAndAssetCtxs` 的 universe 快照。用于记录当时的市场池版本。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | TEXT PK | 快照 ID |
+| `captured_at` | INTEGER | 采集时间 |
+| `source` | TEXT | `hyperliquid-info` |
+| `universe_hash` | TEXT | universe 内容哈希 |
+| `universe_count` | INTEGER | universe 合约总数（含已下架） |
+| `eligible_count` | INTEGER | 通过流动性过滤、进入研究池的合约数 |
+
+`universe_count` 与 `eligible_count` 必须分开记录：前者约 230 且缓慢增长，后者在默认门槛下通常是个位数到二十几，是回测口径的真正边界。
+
+### `asset_context_snapshots`
+
+`metaAndAssetCtxs` 与 universe 按下标匹配后的实时上下文。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `snapshot_id` | TEXT | 对应市场快照 |
+| `symbol` | TEXT | 合约名 |
+| `mark_px` | REAL | 标记价格 |
+| `mid_px` | REAL | 盘口中价；盘口为空时为 NULL |
+| `oracle_px` | REAL | 预言机价格 |
+| `prev_day_px` | REAL | 24 小时前价格 |
+| `funding` | REAL | 当前小时资金费率 |
+| `premium` | REAL | 溢价 |
+| `open_interest` | REAL | 当前持仓量 |
+| `day_ntl_vlm` | REAL | 24 小时名义成交额 |
+| `day_base_vlm` | REAL | 24 小时基础资产成交量 |
+| `impact_bid_px` | REAL | `impactPxs[0]` |
+| `impact_ask_px` | REAL | `impactPxs[1]` |
+| `captured_at` | INTEGER | 采集时间 |
+| `raw_json` | TEXT | 原始 context，便于排查 |
+
+主键为 `(snapshot_id, symbol)`。
+
+`impact_bid_px` / `impact_ask_px` 必须落成独立列而不是只留在 `raw_json` 里：可执行性评分（`STRATEGY.md` 第 6 节，占 20 分）和成本地板约束都依赖 impact 价差，埋在 JSON 里无法参与 SQL 过滤与时序回溯。
+
+索引为 `(symbol, captured_at DESC)`，用于按合约回溯 funding、持仓量和成交额时序。**不建 `(captured_at, day_ntl_vlm)` 索引**：排行始终按 `snapshot_id` 分组生成，该组合无查询命中它。
+
+### `market_rankings`
+
+由某次资产上下文快照生成的研究池结果。该表保存"当时研究池是谁、如何排序"，不重新覆盖原始快照。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `snapshot_id` | TEXT | 对应资产上下文快照 |
+| `symbol` | TEXT | 合约名 |
+| `rank` | INTEGER | 成交额排名（仅排序，入池条件见过滤器） |
+| `day_ntl_vlm` | REAL | 排名使用的 24 小时名义成交额 |
+| `mark_px` | REAL | 排行时的标记价格 |
+| `spread_bps` | REAL | 入池时的 impact 价差（bp） |
+| `created_at` | INTEGER | 生成时间 |
+
+主键为 `(snapshot_id, symbol)`，`(snapshot_id, rank)` 唯一并建索引。
+
+### `hourly_bars`
+
+规范化后的 OHLCV，来源为 `candleSnapshot`。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `symbol` | TEXT | 合约名，对应响应中的 `s` |
+| `timestamp` | INTEGER | bar 开始时间 `t`，UTC 毫秒 |
+| `close_time` | INTEGER | bar 结束时间 `T`，用于判断是否为未收盘 bar |
+| `open` / `high` / `low` / `close` | REAL | 价格，对应 `o` / `h` / `l` / `c` |
+| `volume` | REAL | 基础资产数量，对应 `v` |
+| `trade_count` | INTEGER | 成交笔数，对应 `n` |
+| `notional_volume` | REAL | **派生字段**，非 API 返回 |
+| `source` | TEXT | `hyperliquid-candle` |
+
+主键为 `(symbol, timestamp)`。写入使用幂等 upsert，禁止重复 bar。
+
+`candleSnapshot` 只返回 `t/T/s/i/o/c/h/l/v/n`，**没有名义成交额字段**。`notional_volume` 由 `volume * (high + low + close) / 3` 派生并标注为估算值；不得把它当作与 `dayNtlVlm` 同口径的观测值。
+
+采集约束：
+
+- 单次响应上限 5000 根。实测请求 400 天区间只返回最近的 5001 根，即服务端向后截断。
+- 回补必须**从当前时间向历史方向翻页**，每页以上一页最早的 `t` 作为新的 `endTime`。
+- 最后一根 bar 可能未收盘（`T > now`），回测前必须按 `close_time` 剔除，否则引入未来数据。
+
+### `funding_history`
+
+来自 `fundingHistory` 端点（`{type, coin, startTime, endTime}`）。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `symbol` | TEXT | 合约名 |
+| `time` | INTEGER | 结算时间，UTC 毫秒 |
+| `funding_rate` | REAL | 该小时实际资金费率 |
+| `premium` | REAL | 该小时溢价 |
+
+主键为 `(symbol, time)`。
+
+**历史 funding 是可重建的。** 该端点返回逐小时的历史 `fundingRate`，不需要用当前值回填，也不需要因缺失而关闭 funding 评分项。Hyperliquid 按**小时**结算资金费，不是 8 小时，回测的 funding 成本必须按持仓覆盖的每个小时逐笔累加。
+
+### `pair_runs` 与 `pair_rankings`
+
+`pair_runs` 保存一次扫描的参数、数据截止时间和算法版本；`pair_rankings` 保存该运行的配对评分快照。
+
+`pair_runs` 至少包含：
+
+- `universe_snapshot_id`、`eligible_count`
+- `lookback_bars`、`max_lag_bars`、`train_ratio`
+- `hypothesis_count`（`N * (N-1) * maxLagBars`）、`fdr_q`、`fdr_passed_count`、`permutation_rounds`
+
+配对记录至少包含：
+
+- `leader_symbol`、`follower_symbol`、`lag_bars`
+- `return_basis`（`residual` 或 `raw`，见 `STRATEGY.md` 第 3 节）
+- `relationship_sign`、`beta`
+- `shape_similarity`、`lagged_correlation`、`synchronous_correlation`
+- `lag_edge`、`directional_accuracy`
+- `episode_count`、`lag_stability`
+- `permutation_p_value`、`fdr_passed`
+- `discovery_score`、`execution_score`、`score`
+- `signal`、`quality`、`created_at`
+
+### `backtest_runs` 与 `backtest_results`
+
+回测任务与结果分离保存。
+
+- `backtest_runs`：配置 JSON、状态、进度、数据截止时间、市场池版本、算法版本。
+- `backtest_results`：按 `config_key` 唯一缓存完整结果 JSON。
+
+结果 JSON 包含 summary、equity curve、drawdown、regime breakdown、pair attribution 和 trades。
+
+### 模拟交易表
+
+| 表 | 作用 |
+| --- | --- |
+| `paper_accounts` | 账户余额、权益、保证金和配置 |
+| `paper_positions` | 配对两腿当前仓位、均价、数量和未实现盈亏 |
+| `paper_orders` | 信号生成的模拟订单及状态 |
+| `paper_trades` | 实际模拟成交、手续费、funding 和滑点 |
+| `paper_equity_snapshots` | 账户权益时间序列 |
+
+模拟交易表只由 paper trading 服务写入，回测只读行情并写入自己的结果表。
+
+`paper_orders` 需要 `(account_id, bar_timestamp, pair_key)` 唯一约束，用约束而不是应用层判断保证小时任务幂等。
+
+## 3. 版本与可复现性
+
+每次扫描、回测和模拟交易均记录：
+
+- `data_cutoff_at`
+- `universe_snapshot_id`
+- `strategy_version`
+- `config_json`
+- `config_key`
+
+`config_key` 使用稳定排序后的 JSON 生成，用于结果缓存和重复运行去重。
+
+## 4. 数据边界
+
+- `dayNtlVlm` 是快照字段，不可直接当作历史成交额。
+- 历史成交额排名使用 bar 的派生 `notional_volume` 滚动计算，并标注为估算口径。
+- 历史 funding 通过 `fundingHistory` 重建，按小时累加；仅当该端点也无数据时才标记成本不完整，不得用当前 funding 回填。
+- 历史 open interest 与 impact 价差**无法重建**，只有从本项目开始采集之后的快照。依赖它们的评分项在数据缺失区间必须关闭并在结果中标记，不得用当前值回填。
+- 所有时间统一存 UTC，展示层再转换为本地时间。
+
+## 5. 并发约束
+
+API、小时调度器、回补脚本和寻优 worker 会同时打开同一个 SQLite 文件。因此：
+
+- 连接建立时依次执行 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON`、`busy_timeout = 8000`。
+- 写事务一律使用 `BEGIN IMMEDIATE`。WAL 下用普通 `BEGIN` 起读事务再升级写锁，多写者会直接 `SQLITE_BUSY` 而非等待。
+- `node:sqlite` 的 `DatabaseSync` 句柄不可跨 `worker_threads` 传递，每个 worker 必须自建连接。寻优 worker 默认只读，结果由主线程统一落库。
