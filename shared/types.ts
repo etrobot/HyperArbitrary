@@ -1,5 +1,9 @@
 export interface MarketMetadata {
   symbol: string;
+  /** Hyperliquid 原生 perp 或 HIP-3 外部 DEX。 */
+  marketType?: 'native' | 'hip3';
+  dex?: string | null;
+  displaySymbol?: string;
   szDecimals: number;
   maxLeverage: number;
   marginTableId: number | null;
@@ -31,14 +35,353 @@ export interface MarketRankingItem extends MarketMetadata, AssetContext {
   spreadBps: number | null;
 }
 
+export interface CandleBar {
+  symbol: string;
+  timestamp: number;
+  closeTimestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  /** K 线接口没有名义成交额，这一列是明确标注的估算值。 */
+  estimatedNotionalVolume: number;
+}
+
+export interface FundingBar {
+  symbol: string;
+  timestamp: number;
+  fundingRate: number;
+}
+
+export interface ResearchConfig {
+  lookbackBars: number;
+  maxLagBars: number;
+  minOverlapBars: number;
+  trainRatio: number;
+  fdrQ: number;
+  permutations: number;
+  maxPairs: number;
+  minLagEdge: number;
+}
+
+export interface PairResearchResult {
+  pairId: string;
+  leader: string;
+  follower: string;
+  lagBars: number;
+  relationSign: 1 | -1;
+  synchronousCorrelation: number;
+  laggedCorrelation: number;
+  lagEdge: number;
+  directionalAccuracy: number;
+  shapeSimilarity: number;
+  trainLagEdge: number;
+  validationLagEdge: number;
+  validationDirectionalAccuracy: number;
+  pValue: number;
+  fdrQValue: number;
+  hypothesisCount: number;
+  permutationCount: number;
+  score: number;
+  returnBasis: 'raw' | 'residual';
+  startTimestamp: number;
+  endTimestamp: number;
+  // 滚动研究的稳定性特征（一次性扫描时缺省）
+  foldsSelected?: number;
+  foldsTotal?: number;
+  selectionRate?: number;
+  lagStability?: number;
+  signConsistency?: number;
+  bestLagMedian?: number;
+  bestLagIqr?: number;
+  testLagEdge?: number;
+  trendAdjustment?: number;
+  foldPairs?: string[];
+}
+
+
+export interface ResearchSummary {
+  universeCount: number;
+  eligibleCount: number;
+  pairCount: number;
+  hypothesisCount: number;
+  fdrPassedCount: number;
+  survivorBias: boolean;
+}
+
+export interface ResearchResult {
+  config: ResearchConfig;
+  generatedAt: string;
+  summary: ResearchSummary;
+  pairs: PairResearchResult[];
+}
+
+export interface BacktestConfig {
+  initialCapital: number;
+  feeRate: number;
+  maxPositions: number;
+  positionPct: number;
+  signalZ: number;
+  maxHoldBars: number | null;
+  takeProfitPct: number;
+  stopLossPct: number;
+}
+
+export interface BacktestTrade {
+  pairId: string;
+  entryTimestamp: number;
+  exitTimestamp: number;
+  leader: string;
+  follower: string;
+  side: 'long_follower' | 'short_follower';
+  exitReason: 'take_profit' | 'stop_loss' | 'timeout' | 'end_of_data';
+  pnl: number;
+  fees: number;
+  funding: number;
+  returnPct: number;
+}
+
+export interface BacktestMetrics {
+  initialCapital: number;
+  finalCapital: number;
+  totalReturnPct: number;
+  annualizedReturnPct: number;
+  maxDrawdownPct: number;
+  sharpe: number | null;
+  winRate: number | null;
+  profitFactor: number | null;
+  tradeCount: number;
+}
+
+export interface BacktestResult {
+  config: BacktestConfig;
+  metrics: BacktestMetrics;
+  equity: Array<{ timestamp: number; equity: number }>;
+  trades: BacktestTrade[];
+}
+
 export interface MarketRankingSnapshot {
   id: string;
   capturedAt: string;
   /** meta.universe 中的合约总数（含已下架） */
   universeCount: number;
-  /** 通过流动性与可交易性过滤、进入排行的合约数 */
+  /** 当前快照中按成交额排序并展示的合约数，默认最多 50 个 */
   eligibleCount: number;
   rankings: MarketRankingItem[];
+}
+
+// ---------------------------------------------------------------------------
+// 模拟交易
+// ---------------------------------------------------------------------------
+
+/** 配对方向：以 follower 腿的方向命名，与回测的 BacktestTrade.side 同口径 */
+export type PaperPositionSide = 'long_follower' | 'short_follower';
+
+export type PaperExitReason =
+  | 'take_profit'
+  | 'stop_loss'
+  | 'timeout'
+  | 'liquidation'
+  | 'manual';
+
+export type PaperOrderIntent = 'open' | 'close';
+export type PaperOrderStatus = 'filled' | 'skipped';
+
+/** 候选配对未能开仓的原因，逐条落库供复盘 */
+export type PaperSkipReason =
+  | 'no_signal'
+  | 'already_open'
+  | 'max_positions'
+  | 'symbol_exposure'
+  | 'cost_floor'
+  | 'size_rounding'
+  | 'insufficient_cash'
+  | 'missing_price'
+  | 'insufficient_history'
+  | 'account_liquidated';
+
+export interface PaperTradingConfig {
+  feeRate: number;
+  /** 单配对占权益比例，指两腿名义价值之和（STRATEGY.md 7.2） */
+  positionPct: number;
+  maxPositions: number;
+  signalZ: number;
+  /** 名义 / 保证金；默认 1 表示不加杠杆 */
+  leverage: number;
+  maintenanceMarginRatio: number;
+  /** 单标的净名义敞口占权益上限 */
+  maxSymbolExposurePct: number;
+  /** 预期收益至少为往返成本的多少倍 */
+  costFloorMultiple: number;
+  takeProfitPct: number;
+  stopLossPct: number;
+  /** null 表示按 clamp(2 * lag, 4, 24) 自动推导 */
+  maxHoldBars: number | null;
+  /** 信号使用的历史 bar 数 */
+  lookbackBars: number;
+  /** 研究结果缓存时长，超时才重新扫描 Top 50 */
+  researchTtlMs: number;
+}
+
+export interface PaperAccount {
+  id: string;
+  name: string;
+  status: 'active' | 'liquidated';
+  initialCapital: number;
+  /** 已实现现金，不含未实现盈亏，也不含被保证金占用的部分 */
+  cash: number;
+  realizedPnl: number;
+  feesPaid: number;
+  fundingPaid: number;
+  slippagePaid: number;
+  config: PaperTradingConfig;
+  createdAt: string;
+  updatedAt: string;
+  liquidatedAt: string | null;
+}
+
+export interface PaperLeg {
+  symbol: string;
+  direction: 1 | -1;
+  /** 基础资产数量，已按 szDecimals 取整 */
+  size: number;
+  price: number;
+  notional: number;
+}
+
+export interface PaperPosition {
+  id: string;
+  accountId: string;
+  pairKey: string;
+  leaderLeg: PaperLeg;
+  followerLeg: PaperLeg;
+  lagBars: number;
+  side: PaperPositionSide;
+  /** 两腿名义价值之和 */
+  notional: number;
+  margin: number;
+  entryFee: number;
+  entrySlippage: number;
+  fundingAccrued: number;
+  /** 已结算 funding 的最后一个小时（UTC 毫秒），避免重复计提 */
+  fundingSettledThrough: number;
+  takeProfitPct: number;
+  stopLossPct: number;
+  maxHoldBars: number;
+  entryBarTimestamp: number;
+  openedAt: string;
+}
+
+/** 叠加实时行情后的持仓视图 */
+export interface PaperPositionView extends PaperPosition {
+  leaderPrice: number | null;
+  followerPrice: number | null;
+  unrealizedPnl: number | null;
+  returnPct: number | null;
+  heldBars: number;
+}
+
+export interface PaperOrder {
+  id: string;
+  accountId: string;
+  barTimestamp: number;
+  pairKey: string;
+  leader: string;
+  follower: string;
+  intent: PaperOrderIntent;
+  side: PaperPositionSide;
+  status: PaperOrderStatus;
+  skipReason: PaperSkipReason | null;
+  signalZ: number | null;
+  requestedNotional: number;
+  createdAt: string;
+}
+
+export interface PaperTrade {
+  id: string;
+  accountId: string;
+  orderId: string;
+  positionId: string;
+  pairKey: string;
+  barTimestamp: number;
+  action: PaperOrderIntent;
+  side: PaperPositionSide;
+  exitReason: PaperExitReason | null;
+  leaderLeg: PaperLeg;
+  followerLeg: PaperLeg;
+  notional: number;
+  fees: number;
+  slippage: number;
+  funding: number;
+  /** 开仓成交的 pnl 恒为 0，平仓时才结算 */
+  pnl: number;
+  returnPct: number;
+  createdAt: string;
+}
+
+export interface PaperEquityPoint {
+  barTimestamp: number;
+  equity: number;
+  cash: number;
+  unrealizedPnl: number;
+  marginUsed: number;
+  grossNotional: number;
+  openPositions: number;
+}
+
+export interface PaperMetrics {
+  equity: number;
+  cash: number;
+  unrealizedPnl: number;
+  realizedPnl: number;
+  totalReturnPct: number;
+  marginUsed: number;
+  /** equity / marginUsed；没有占用保证金时为 null */
+  marginLevel: number | null;
+  grossNotional: number;
+  openPositions: number;
+  feesPaid: number;
+  fundingPaid: number;
+  slippagePaid: number;
+  closedTradeCount: number;
+  winRate: number | null;
+}
+
+export interface PaperAccountSnapshot {
+  account: PaperAccount | null;
+  positions: PaperPositionView[];
+  equity: PaperEquityPoint[];
+  trades: PaperTrade[];
+  orders: PaperOrder[];
+  metrics: PaperMetrics | null;
+  /** 用于计算未实现盈亏的行情快照时间，判断数据新鲜度 */
+  marketCapturedAt: string | null;
+  schedulerEnabled: boolean;
+}
+
+export interface PaperSkippedCandidate {
+  pairKey: string;
+  leader: string;
+  follower: string;
+  reason: PaperSkipReason;
+  signalZ: number | null;
+}
+
+export interface PaperEvaluationResult {
+  /** duplicate 表示该 bar 已经评估过，本次没有产生任何订单 */
+  status: 'evaluated' | 'duplicate' | 'no_account';
+  barTimestamp: number;
+  opened: PaperTrade[];
+  closed: PaperTrade[];
+  skipped: PaperSkippedCandidate[];
+  liquidated: boolean;
+  /** 本次结算的 funding 合计（正数表示收入） */
+  fundingSettled: number;
+  equity: PaperEquityPoint | null;
+  marketCapturedAt: string | null;
+  researchGeneratedAt: string | null;
+  detail?: string;
 }
 
 export interface HealthPayload {
@@ -48,4 +391,378 @@ export interface HealthPayload {
   schemaVersion: number;
   databasePath: string;
   latestSnapshotAt: string | null;
+  paperAccountId: string | null;
+  paperSchedulerEnabled: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 数据覆盖与 dataset version
+// ---------------------------------------------------------------------------
+
+export interface DataGap {
+  start: number;
+  end: number;
+  /** 缺失的小时数 */
+  missingBars: number;
+}
+
+export interface SymbolCoverage {
+  symbol: string;
+  expectedBars: number;
+  presentBars: number;
+  coverageRatio: number;
+  gapCount: number;
+  gaps: DataGap[];
+  latestTimestamp: number | null;
+  earliestTimestamp: number | null;
+}
+
+export interface DataCoverage {
+  algorithm: string;
+  generatedAt: string;
+  /** 数据截止时间：最新已收盘 bar 的时间 */
+  dataCutoff: number | null;
+  requestedStart: number;
+  requestedEnd: number;
+  symbols: SymbolCoverage[];
+  overallCoverageRatio: number;
+  complete: boolean;
+  /** 覆盖完整时按排序后的内容计算，重复数据不变化 */
+  datasetVersion: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 趋势模块（1h 多尺度，七类状态软隶属度）
+// ---------------------------------------------------------------------------
+
+export type TrendRegime =
+  | 'mainline_up'
+  | 'first_pullback'
+  | 'high_stall'
+  | 'box_range'
+  | 'low_volume_noise'
+  | 'grinding_down'
+  | 'panic_crash'
+  | 'unknown';
+
+export type TrendFilterMode = 'off' | 'avoid_chaos' | 'trend_aligned' | 'strict';
+
+export interface TrendFeatures {
+  ret24h: number;
+  ret72h: number;
+  vol24h: number;
+  vol72h: number;
+  slope7d: number;
+  slope14d: number;
+  r2_7d: number;
+  r2_14d: number;
+  slope30d: number;
+  drawdown30d: number;
+  rangePosition: number;
+  volumeRatio72h: number;
+  volRatio72h: number;
+  midCrossings: number;
+  pullbackSegments: number;
+  timeSinceHigh30d: number;
+  maxDrawdown24h: number;
+  maxDrawdown72h: number;
+  fundingExtreme: number;
+}
+
+export interface TrendProfile {
+  symbol: string;
+  timestamp: number;
+  regime: TrendRegime;
+  /** 0..1 主状态隶属度 */
+  membership: number;
+  /** 0..1 主/次隶属度差距带来的置信度 */
+  confidence: number;
+  /** -1..1 方向性趋势分：清晰顺势收敛到 ±1，无序接近 0 */
+  score: number;
+  direction: 'up' | 'down' | 'flat' | 'unknown';
+  configVersion: string;
+}
+
+export interface TrendAdjustment {
+  /** -1..1 可解释加减分 */
+  adjustment: number;
+  followerScore: number;
+  leaderScore: number;
+  /** follower 趋势方向是否与交易方向一致 */
+  aligned: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 滚动研究（多折样本外验证）
+// ---------------------------------------------------------------------------
+
+export interface RollingFold {
+  foldIndex: number;
+  trainStart: number;
+  trainEnd: number;
+  validationStart: number;
+  validationEnd: number;
+  testStart: number;
+  testEnd: number;
+  hypothesisCount: number;
+  fdrPassedCount: number;
+  permutationPassedCount: number;
+  candidates: number;
+  seed: number;
+}
+
+export interface RollingResearchResult extends ResearchResult {
+  rolling: true;
+  seed: number;
+  strategyVersion: string;
+  dataCutoff: number;
+  datasetVersion: string | null;
+  folds: RollingFold[];
+}
+
+// ---------------------------------------------------------------------------
+// 组合回测（多配对共享资金）
+// ---------------------------------------------------------------------------
+
+export type ExitReason =
+  | 'take_profit'
+  | 'stop_loss'
+  | 'timeout'
+  | 'end_of_data';
+
+export interface PortfolioTrade {
+  pairId: string;
+  entryTimestamp: number;
+  entryIndex: number;
+  exitTimestamp: number;
+  exitIndex: number;
+  leader: string;
+  follower: string;
+  side: 'long_follower' | 'short_follower';
+  exitReason: ExitReason;
+  /** 开仓时预算的名义价值（两腿合计） */
+  entryNotional: number;
+  leaderNotional: number;
+  followerNotional: number;
+  pnl: number;
+  fees: number;
+  funding: number;
+  slippage: number;
+  returnPct: number;
+  heldBars: number;
+  lagBars: number;
+}
+
+export interface PortfolioMetrics {
+  initialCapital: number;
+  finalCapital: number;
+  totalReturnPct: number;
+  annualizedReturnPct: number;
+  annualizedVolPct: number;
+  sharpe: number | null;
+  sortino: number | null;
+  calmar: number | null;
+  maxDrawdownPct: number;
+  maxDrawdownDurationBars: number;
+  recoveryBars: number;
+  winRate: number | null;
+  profitFactor: number | null;
+  avgHoldBars: number | null;
+  tradeCount: number;
+  totalFees: number;
+  totalFunding: number;
+  totalSlippage: number;
+  /** 总成本 / 总毛利；毛利≤0 时为 null */
+  costShareOfGrossPnl: number | null;
+  equityPeak: number;
+}
+
+export interface PortfolioEquityPoint {
+  timestamp: number;
+  equity: number;
+  cash: number;
+  unrealizedPnl: number;
+  grossNotional: number;
+  openPositions: number;
+}
+
+export interface PortfolioBacktestConfig {
+  initialCapital: number;
+  feeRate: number;
+  leverage: number;
+  maxPositions: number;
+  positionPct: number;
+  maxSymbolExposurePct: number;
+  grossNotionalPct: number;
+  signalZ: number;
+  maxHoldBars: number | null;
+  takeProfitSigmaMult: number;
+  stopLossSigmaMult: number;
+  minLagEdge: number;
+  costFloorMultiple: number;
+  features: Array<Record<string, number>>;
+  trendFilter: TrendFilterMode;
+  /** 额外滑点压力（bp），寻优不选择此项 */
+  slippageBps: number;
+  seed: number;
+}
+
+export interface PairContribution {
+  pairId: string;
+  tradeCount: number;
+  pnl: number;
+  fees: number;
+  funding: number;
+  returnPct: number;
+}
+
+export interface TrendContribution {
+  regime: TrendRegime;
+  tradeCount: number;
+  pnl: number;
+  returnPct: number;
+}
+
+export interface PortfolioBacktestResult {
+  config: PortfolioBacktestConfig;
+  metrics: PortfolioMetrics;
+  equity: PortfolioEquityPoint[];
+  trades: PortfolioTrade[];
+  foldResults: Array<{
+    foldIndex: number;
+    windowStart: number;
+    windowEnd: number;
+    metrics: PortfolioMetrics;
+    tradeCount: number;
+    totalReturnPct: number;
+  }>;
+  skipReasons: Record<string, number>;
+  exitReasons: Record<string, number>;
+  pairContributions: PairContribution[];
+  trendContributions: TrendContribution[];
+  warnings: string[];
+  datasetVersion: string | null;
+  dataCutoff: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// 参数寻优
+// ---------------------------------------------------------------------------
+
+export interface OptimizationAxis {
+  key: keyof PortfolioBacktestConfig;
+  min: number;
+  max: number;
+  /** 网格/邻域步长 */
+  step: number;
+  integer?: boolean;
+  log?: boolean;
+}
+
+export interface OptimizationConfig {
+  strategyVersion: string;
+  datasetVersion: string | null;
+  dataCutoff: number | null;
+  seed: number;
+  targetMaxTrials: number;
+  coarseGridSize: number;
+  coordinateMaxIter: number;
+  multiStartSeeds: number;
+  sensitivityNeighborSteps: number;
+  folds: number;
+  fixed: PortfolioBacktestConfig;
+  axes: OptimizationAxis[];
+}
+
+export interface TrialMetric {
+  objective: number;
+  totalReturnPct: number;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+  tradeCount: number;
+  winRate: number | null;
+}
+
+export type OptimizationStage = 'coarse' | 'coordinate' | 'multi_start' | 'final';
+
+export interface OptimizationTrial {
+  index: number;
+  params: Record<string, number>;
+  stage: OptimizationStage;
+  inSample: TrialMetric;
+  validation: TrialMetric;
+  durationMs: number;
+  cacheHit: boolean;
+  error?: string;
+}
+
+export interface SensitivityAxis {
+  key: string;
+  values: number[];
+  metrics: Array<{ value: number; objective: number; tradeCount: number; totalReturnPct: number }>;
+  bestIndex: number;
+  isSensitive: boolean;
+  isPlateau: boolean;
+  recommendedMin: number;
+  recommendedMax: number;
+}
+
+export interface OptimizationSensitivity {
+  axes: SensitivityAxis[];
+}
+
+export interface OptimizationResult {
+  config: OptimizationConfig;
+  best: PortfolioBacktestConfig;
+  bestInSample: TrialMetric;
+  bestValidation: TrialMetric;
+  trials: OptimizationTrial[];
+  sensitivity: OptimizationSensitivity;
+  warnings: string[];
+  completedAt: string;
+  datasetVersion: string | null;
+  dataCutoff: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// 数据回补结果
+// ---------------------------------------------------------------------------
+
+export interface BackfillSymbolResult {
+  symbol: string;
+  candles: number;
+  funding: number;
+  error?: string;
+}
+
+export interface BackfillSummary {
+  requested: number;
+  completed: number;
+  failed: number;
+  candlesSaved: number;
+  fundingSaved: number;
+  days: number;
+  startTime: number;
+  endTime: number;
+  results: BackfillSymbolResult[];
+}
+
+// ---------------------------------------------------------------------------
+// 异步数据回补任务
+// ---------------------------------------------------------------------------
+
+export type BackfillRunStatus = 'running' | 'completed' | 'failed' | 'partial_failed' | 'cancelled';
+
+export interface BackfillRun {
+  id: string;
+  createdAt: number;
+  status: BackfillRunStatus;
+  progress: number;
+  days: number;
+  startTime: number;
+  endTime: number;
+  symbols: string[];
+  result: BackfillSummary | null;
+  error: string | null;
+  completedAt: number | null;
 }

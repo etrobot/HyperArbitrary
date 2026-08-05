@@ -2,13 +2,13 @@
 
 ## 1. 项目目标
 
-HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完成以下闭环：
+HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，已完成以下闭环：
 
 ```text
-市场上下文采集 -> 流动性过滤研究池 -> Lead-Lag 配对评分
+市场上下文采集 -> 成交额 Top 50 -> Lead-Lag 配对评分
                                         -> 双腿回测
-                                        -> 参数寻优
-                                        -> 模拟交易
+                                        -> 模拟交易 (Paper Trading)
+                                        -> 参数寻优 (后续阶段)
 ```
 
 项目复用 `usArbitrary` 的研究终端视觉和组合回测设计，但不复用其美股数据，也不接入 `open-alpha-arena` 的账户和交易表。
@@ -25,6 +25,8 @@ HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完�
 
 ## 3. 分阶段交付
 
+当前交付范围覆盖 Phase 1 行情、Phase 2 Lead-Lag 核心、Phase 3 双腿回测核心、Phase 4 API/界面，以及 Phase 6 模拟交易；参数寻优（Phase 5）暂保留为后续阶段。
+
 ### Phase 0：工程初始化
 
 - 配置 TypeScript、Vite、Express、SQLite 和测试脚本。
@@ -37,15 +39,21 @@ HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完�
 
 - 实现**单次** `metaAndAssetCtxs` 请求，同时取得 universe 与实时上下文，按下标对齐（不再单独请求 `meta`）。
 - 解析并落库 `markPx`、`midPx`、`oraclePx`、`prevDayPx`、`funding`、`premium`、`openInterest`、`dayNtlVlm`、`dayBaseVlm`、`impactPxs`。
-- 过滤已下架、仅逐仓、成交额低于门槛、impact 价差过宽的合约，得到研究池；名次只用于排序。
+- 排除已下架合约后按 `dayNtlVlm` 排序取 Top 50；only-isolated、成交额和 impact 价差作为研究/回测特征，不在研究入口过滤。
 - 实现 Candle API 向历史方向分页回补 1h OHLCV，单页上限 5000，剔除未收盘 bar。
 - 实现 `fundingHistory` 回补，按小时落库。
 - 保存市场与资产上下文快照。
-- 验收：`Markets Volume Rankings` 显示研究池及 `universeCount` / `eligibleCount`；数据刷新失败时保留上一份快照并展示状态；回补脚本重复执行不产生重复 bar。
+- 验收：`Markets Volume Rankings` 显示 Top 50 及 `universeCount` / `eligibleCount`；数据刷新失败时保留上一份快照并展示状态；回补脚本重复执行不产生重复 bar。
+
+### Phase 1 补充实现
+
+- `scripts/backfill.ts` 默认解析研究池并并发回补全部合约，支持 `BTC ETH` 指定合约与 `--days` 窗口。
+- 回补通过 `HistoryIngestService` 并发执行，带重试与请求间隔；窗口已覆盖时跳过，重复执行不产生重复 bar。
+- `/api/research` 与 `/api/backtest` 在缺数据时按各自窗口自动回补，无需先手动运行脚本即可完成研究闭环。
 
 ### Phase 2：Lead-Lag 发现与排行
 
-- 对研究池成员构造共同时间轴和对数收益。
+- 对成交额 Top 50 成员构造共同时间轴和对数收益。
 - 按 `STRATEGY.md` 第 3 节的分支口径处理 BTC 残差化，记录 `return_basis`。
 - 双向搜索 1 到 `maxLagBars` 的局部领先关系。
 - 计算同步相关、错位相关、Lag Edge、方向命中率、形态相似度、复现次数和 Lag 稳定性。
@@ -69,7 +77,7 @@ HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完�
 
 - 增加回测任务、结果缓存和任务状态查询。
 - 实现回测参数面板、净值图、回撤图、配对排行、状态绩效和交易明细。
-- 界面需展示研究池规模、被过滤市场数与过滤原因，避免误以为始终是 50 个市场。
+- 界面需展示 Top 50 研究范围、成交额、impact spread 和 only-isolated 属性，避免把统计范围误认为统一可执行池。
 - 复用 `usArbitrary` 的暗色紧凑布局、表格密度和详情抽屉。
 - 验收：同一数据与配置重复请求命中缓存，任务错误不会生成部分结果。
 
@@ -83,11 +91,13 @@ HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完�
 
 ### Phase 6：模拟交易
 
-- 增加独立 paper account、orders、positions、trades 和 equity snapshots。
-- 按小时刷新行情和研究池，生成信号并模拟双腿成交。
-- 实现 funding、止盈止损、超时、保证金和模拟强平检查。
+- 增加独立 paper account、orders、positions、trades 和 equity snapshots 表（schema v3）。
+- 按小时刷新行情和研究池（缓存 24h），生成信号并模拟双腿成交。
+- 采用与回测相同的 `backtest/signals/leadLag.ts` 和 `backtest/costs.ts` 成本模型。
+- 实现逐小时 funding 计提、止盈止损、超时平仓、保证金监控和模拟强平。
+- 评估单次任务按 bar 幂等（`paper_equity_snapshots` 主键约束与 `paper_orders` 唯一约束保证）。
 - 研究池成员变化时，已持仓配对按原规则平仓，不因掉出研究池而立即强平。
-- 验收：模拟交易与回测使用同一信号和成本模型；同一 bar 重复执行小时任务不产生第二笔订单（由唯一约束保证）；服务重启后账户状态可恢复。
+- 验收：`npm test` 包含 19 个 paper trading 单元测试，涵盖开仓滑点、幂等、funding 计提、止盈止损/超时、模拟强平、重启恢复、掉出池不强平、无未来数据、信号与回测共享；服务重启后账户状态完好。
 
 ## 4. 测试与质量门槛
 
@@ -106,6 +116,6 @@ HyperArbitrary 是独立的 Hyperliquid 永续合约研究工作台，首版完�
 
 ## 6. 已知设计张力
 
-- **研究池太小。** 在默认流动性门槛下只有个位数到二十几个市场，有序配对数量在几十到几百之间。样本外证据积累缓慢，且放宽门槛换取样本量会同时抬高交易成本。首版接受小池，通过 FDR 与置换检验控制假阳性，而不是靠扩大池子凑样本。
+- **Top 50 尾部成本更高。** 扩大横截面会增加配对数量，但尾部市场的 impact spread、funding 和成交能力可能恶化；通过 FDR、置换检验和回测成本模型控制解释风险。
 - **窗口长度非平稳。** 720 bar 是默认起点而非结论，需要通过滚动重估与样本外衰减监控持续校准。
-- **幸存者偏差。** 首版研究池按当前流动性筛选后固定回溯，直到快照积累足够才能切换为历史时点动态池。
+- **幸存者偏差。** 首版 Top 50 按当前成交额筛选后固定回溯，直到快照积累足够才能切换为历史时点动态 Top 50。

@@ -13,7 +13,7 @@ interface StoredRankingRow {
   captured_at: number;
   universe_count: number;
   eligible_count: number;
-  symbol: string;
+  symbol: string | null;
   sz_decimals: number;
   max_leverage: number;
   margin_table_id: number | null;
@@ -57,7 +57,7 @@ function toSnapshot(rows: StoredRankingRow[]): MarketRankingSnapshot | null {
     capturedAt: new Date(first.captured_at).toISOString(),
     universeCount: first.universe_count,
     eligibleCount: first.eligible_count,
-    rankings: rows.map((row) => ({
+    rankings: rows.filter((row): row is StoredRankingRow & { symbol: string } => typeof row.symbol === 'string').map((row) => ({
       symbol: row.symbol,
       szDecimals: row.sz_decimals,
       maxLeverage: row.max_leverage,
@@ -97,7 +97,7 @@ export class MarketRepository {
       INSERT INTO markets
         (symbol, market_type, sz_decimals, max_leverage, margin_table_id,
          is_delisted, only_isolated, updated_at)
-      VALUES (?, 'perp', ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(symbol) DO UPDATE SET
         sz_decimals = excluded.sz_decimals,
         max_leverage = excluded.max_leverage,
@@ -128,6 +128,7 @@ export class MarketRepository {
       for (const market of options.markets) {
         upsertMarket.run(
           market.symbol,
+          market.marketType ?? 'native',
           market.szDecimals,
           market.maxLeverage,
           market.marginTableId,
@@ -213,9 +214,9 @@ export class MarketRepository {
           ranking.spread_bps,
           ranking.rank
         FROM market_snapshots AS snapshot
-        JOIN market_rankings AS ranking ON ranking.snapshot_id = snapshot.id
-        JOIN markets AS market ON market.symbol = ranking.symbol
-        JOIN asset_context_snapshots AS context
+        LEFT JOIN market_rankings AS ranking ON ranking.snapshot_id = snapshot.id
+        LEFT JOIN markets AS market ON market.symbol = ranking.symbol
+        LEFT JOIN asset_context_snapshots AS context
           ON context.snapshot_id = snapshot.id AND context.symbol = ranking.symbol
         WHERE snapshot.id = (
           SELECT id FROM market_snapshots ORDER BY captured_at DESC LIMIT 1

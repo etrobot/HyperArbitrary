@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { unlinkSync } from 'node:fs';
+
+const DB_PATH = join(tmpdir(), `hyperarbitrary-smoke-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+process.env.DATABASE_PATH = DB_PATH;
+process.env.PAPER_TRADING_ENABLED = 'false';
+
+const { createApp, createServices } = await import('../backend/src/app.js');
+
+async function withServer<T>(work: (base: string, services: ReturnType<typeof createServices>) => Promise<T>): Promise<T> {
+  const services = createServices();
+  const app = createApp(services);
+  const server = app.listen(0);
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  const base = `http://127.0.0.1:${address.port}`;
+  try {
+    return await work(base, services);
+  } finally {
+    server.close();
+    services.database.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { unlinkSync(DB_PATH + suffix); } catch { /* already gone */ }
+    }
+  }
+}
+
+test('API 装配可启动，健康检查与路由挂载正常', async () => {
+  await withServer(async (base) => {
+    const health = await fetch(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    const body = await health.json() as { service?: string };
+    assert.equal(body.service, 'hyperarbitrary');
+
+    const missing = await fetch(`${base}/api/optimization/runs/does-not-exist`);
+    assert.equal(missing.status, 404);
+
+    const coverage = await fetch(`${base}/api/data/coverage?days=7`);
+    // 无市场数据时返回 500（无快照），而不是进程崩溃；健康检查仍可用。
+    assert.ok([200, 500].includes(coverage.status));
+
+    // 异步回补任务路由已挂载
+    const missingRun = await fetch(`${base}/api/data/backfill/runs/does-not-exist`);
+    assert.equal(missingRun.status, 404);
+  });
+});

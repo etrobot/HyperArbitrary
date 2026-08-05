@@ -4,6 +4,16 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
+/**
+ * 只新增表、不改动已有表的版本跳变。这些版本可以就地升级：新表由上面的
+ * `CREATE TABLE IF NOT EXISTS` 建好，升级只需推进版本号，本地已回补的
+ * K 线、funding 和快照都不受影响。
+ *
+ * - 1 -> 2：历史 / 研究表
+ * - 2 -> 3：模拟交易账本（paper_*）
+ */
+const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4]);
+
 export class DatabaseClient {
   readonly db: DatabaseSync;
 
@@ -17,10 +27,10 @@ export class DatabaseClient {
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA busy_timeout = 8000');
     this.db.exec(SCHEMA_SQL);
-    this.assertSchemaVersion();
+    this.migrateSchema();
   }
 
-  private assertSchemaVersion(): void {
+  private migrateSchema(): void {
     const row = this.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value?: string } | undefined;
@@ -32,12 +42,47 @@ export class DatabaseClient {
         .run(String(SCHEMA_VERSION));
       return;
     }
-    if (current !== SCHEMA_VERSION) {
+    if (current === SCHEMA_VERSION) return;
+
+    if (current < 4) this.migrateTo4();
+
+    let version = current;
+    while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
+    if (version !== SCHEMA_VERSION) {
       throw new Error(
         `数据库结构版本为 ${current}，当前代码需要 ${SCHEMA_VERSION}。` +
           `请执行迁移或删除 ${this.path} 后重新采集。`,
       );
     }
+    this.db
+      .prepare("UPDATE schema_meta SET value = ? WHERE key = 'schema_version'")
+      .run(String(SCHEMA_VERSION));
+  }
+
+  /** v3 -> v4：为已存在的 research_runs / backtest_runs 补齐任务语义列。 */
+  private migrateTo4(): void {
+    const columns = (table: string): Set<string> =>
+      new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+    const add = (table: string, name: string, definition: string): void => {
+      if (!columns(table).has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+    };
+    const cols: Array<[string, string, string]> = [
+      ['research_runs', 'status', "TEXT NOT NULL DEFAULT 'completed'"],
+      ['research_runs', 'progress', 'REAL NOT NULL DEFAULT 1'],
+      ['research_runs', 'data_cutoff', 'INTEGER'],
+      ['research_runs', 'dataset_version', 'TEXT'],
+      ['research_runs', 'strategy_version', 'TEXT'],
+      ['research_runs', 'cache_key', 'TEXT'],
+      ['research_runs', 'error', 'TEXT'],
+      ['backtest_runs', 'status', "TEXT NOT NULL DEFAULT 'completed'"],
+      ['backtest_runs', 'progress', 'REAL NOT NULL DEFAULT 1'],
+      ['backtest_runs', 'data_cutoff', 'INTEGER'],
+      ['backtest_runs', 'dataset_version', 'TEXT'],
+      ['backtest_runs', 'strategy_version', 'TEXT'],
+      ['backtest_runs', 'cache_key', 'TEXT'],
+      ['backtest_runs', 'error', 'TEXT'],
+    ];
+    for (const [table, name, def] of cols) add(table, name, def);
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

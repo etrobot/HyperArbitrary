@@ -1,0 +1,127 @@
+/**
+ * 研究 / 回测运行的任务语义持久化（§3.2 缺口 3 / §11）。
+ *
+ * 相比旧的 `research_runs`（只有 config + result），这里补齐 status、progress、
+ * dataset/strategy version、cache_key 与失败信息，并支持按配置键命中持久化结果，
+ * 使重复回测不会重跑。
+ */
+import { randomUUID } from 'node:crypto';
+import type { DatabaseClient } from '../db/client.js';
+
+export type RunStatus = 'running' | 'completed' | 'failed' | 'partial_failed' | 'cancelled';
+
+export interface RunTask {
+  id: string;
+  createdAt: number;
+  status: RunStatus;
+  progress: number;
+  dataCutoff?: number | null;
+  datasetVersion?: string | null;
+  strategyVersion?: string | null;
+  cacheKey?: string | null;
+  error?: string | null;
+  result?: unknown;
+}
+
+interface TaskRow {
+  id: string;
+  created_at: number;
+  status: string;
+  progress: number;
+  data_cutoff: number | null;
+  dataset_version: string | null;
+  strategy_version: string | null;
+  cache_key: string | null;
+  error: string | null;
+  result_json: string | null;
+}
+
+function toTask(row: TaskRow): RunTask {
+  let result: unknown = null;
+  if (row.result_json) {
+    try { result = JSON.parse(row.result_json); } catch { result = null; }
+  }
+  const status = (['running', 'completed', 'failed', 'partial_failed', 'cancelled'] as RunStatus[]).includes(row.status as RunStatus) ? row.status as RunStatus : 'failed';
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    status,
+    progress: row.progress,
+    dataCutoff: row.data_cutoff,
+    datasetVersion: row.dataset_version,
+    strategyVersion: row.strategy_version,
+    cacheKey: row.cache_key,
+    error: row.error,
+    result,
+  };
+}
+
+export class ResearchRunTaskRepository {
+  constructor(
+    private readonly database: DatabaseClient,
+    private readonly table = 'research_runs',
+  ) {}
+
+  create(meta: { config: unknown; cacheKey?: string; strategyVersion?: string; datasetVersion?: string | null; dataCutoff?: number | null }): string {
+    const id = randomUUID();
+    this.database.db.prepare(`
+      INSERT INTO research_runs (id, created_at, status, progress, cache_key, strategy_version, dataset_version, data_cutoff, config_json, result_json)
+      VALUES (?, ?, 'running', 0, ?, ?, ?, ?, ?, '')
+    `).run(id, Date.now(), meta.cacheKey ?? null, meta.strategyVersion ?? null, meta.datasetVersion ?? null, meta.dataCutoff ?? null, JSON.stringify(meta.config));
+    return id;
+  }
+
+  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string }): void {
+    const current = this.getById(id);
+    if (!current) return;
+    const status = patch.status ?? current.status;
+    const progress = patch.progress ?? current.progress;
+    this.database.db.prepare(`
+      UPDATE research_runs SET status = ?, progress = ?, result_json = ?, error = ? WHERE id = ?
+    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.error ?? null, id);
+  }
+
+  getById(id: string): RunTask | null {
+    const row = this.database.db.prepare('SELECT * FROM research_runs WHERE id = ?').get(id) as TaskRow | undefined;
+    return row ? toTask(row) : null;
+  }
+
+  /** 按配置键命中：同一配置 + 版本已完成的结果直接复用（用于研究 TTL 缓存与幂等）。 */
+  findByCacheKey(cacheKey: string, status: RunStatus = 'completed'): RunTask | null {
+    const row = this.database.db.prepare('SELECT * FROM research_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, status) as TaskRow | undefined;
+    return row ? toTask(row) : null;
+  }
+}
+
+export class BacktestRunTaskRepository {
+  constructor(private readonly database: DatabaseClient) {}
+
+  create(meta: { config: unknown; cacheKey?: string; strategyVersion?: string; datasetVersion?: string | null; dataCutoff?: number | null }): string {
+    const id = randomUUID();
+    this.database.db.prepare(`
+      INSERT INTO backtest_runs (id, created_at, status, progress, cache_key, strategy_version, dataset_version, data_cutoff, config_json, result_json)
+      VALUES (?, ?, 'running', 0, ?, ?, ?, ?, ?, '')
+    `).run(id, Date.now(), meta.cacheKey ?? null, meta.strategyVersion ?? null, meta.datasetVersion ?? null, meta.dataCutoff ?? null, JSON.stringify(meta.config));
+    return id;
+  }
+
+  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string }): void {
+    const current = this.getById(id);
+    if (!current) return;
+    const status = patch.status ?? current.status;
+    const progress = patch.progress ?? current.progress;
+    this.database.db.prepare(`
+      UPDATE backtest_runs SET status = ?, progress = ?, result_json = ?, error = ? WHERE id = ?
+    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.error ?? null, id);
+  }
+
+  getById(id: string): RunTask | null {
+    const row = this.database.db.prepare('SELECT * FROM backtest_runs WHERE id = ?').get(id) as TaskRow | undefined;
+    return row ? toTask(row) : null;
+  }
+
+  findByCacheKey(cacheKey: string): RunTask | null {
+    const row = this.database.db.prepare('SELECT * FROM backtest_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, 'completed') as TaskRow | undefined;
+    return row ? toTask(row) : null;
+  }
+}

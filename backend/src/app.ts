@@ -1,32 +1,88 @@
 import cors from 'cors';
 import express, { type Express } from 'express';
 
+import { createDataRouter } from './api/data.js';
 import { createHealthRouter } from './api/health.js';
 import { createMarketsRouter } from './api/markets.js';
+import { createOptimizationRouter } from './api/optimization.js';
+import { createPaperRouter } from './api/paper.js';
 import { config } from './config.js';
 import { DatabaseClient } from './db/client.js';
+import { DataBackfillRepository } from './repositories/backfills.js';
 import { MarketRepository } from './repositories/markets.js';
+import { OptimizationRunRepository } from './repositories/optimizations.js';
+import { ResearchRunRepository } from './repositories/pairs.js';
+import { BacktestRunTaskRepository, ResearchRunTaskRepository } from './repositories/runs.js';
+import { PaperRepository } from './repositories/paper.js';
 import { HyperliquidClient } from './services/hyperliquid.js';
 import { MarketDataService } from './services/marketData.js';
+import { HistoryIngestService, MarketHistoryRepository } from './services/klineIngest.js';
+import { BackfillManager } from './services/backfillManager.js';
+import { OptimizationManager } from './services/optimizationManager.js';
+import { CachedResearchProvider, PaperTradingService } from './services/paperTrading.js';
+import { PaperTradingScheduler } from './services/scheduler.js';
+import { createBacktestRouter } from './api/research.js';
+import { createResearchRouter } from './api/research.js';
 
 export interface AppServices {
   database: DatabaseClient;
   markets: MarketRepository;
   marketData: MarketDataService;
+  history: MarketHistoryRepository;
+  historyIngest: HistoryIngestService;
+  paper: PaperTradingService;
+  paperScheduler: PaperTradingScheduler | null;
+  researchRuns: ResearchRunTaskRepository;
+  backtestRuns: BacktestRunTaskRepository;
+  optimizations: OptimizationManager;
+  backfills: BackfillManager;
 }
 
 export function createServices(): AppServices {
   const database = new DatabaseClient(config.databasePath);
   const markets = new MarketRepository(database);
+  const history = new MarketHistoryRepository(database);
+  const hyperliquid = new HyperliquidClient(config.hyperliquidInfoUrl);
+  const marketData = new MarketDataService(
+    hyperliquid,
+    markets,
+    config.marketSnapshotTtlMs,
+    config.ranking,
+  );
+  const historyIngest = new HistoryIngestService(hyperliquid, history);
+  const paper = new PaperTradingService({
+    database,
+    repository: new PaperRepository(database),
+    history,
+    marketData,
+    research: new CachedResearchProvider(
+      new ResearchRunRepository(database),
+      history,
+      marketData,
+      historyIngest,
+    ),
+    ingest: historyIngest,
+    defaultInitialCapital: config.paper.initialCapital,
+  });
+  const researchRuns = new ResearchRunTaskRepository(database);
+  const backtestRuns = new BacktestRunTaskRepository(database);
+  const optimizations = new OptimizationManager(new OptimizationRunRepository(database));
+  const backfills = new BackfillManager(new DataBackfillRepository(database), historyIngest);
   return {
     database,
     markets,
-    marketData: new MarketDataService(
-      new HyperliquidClient(config.hyperliquidInfoUrl),
-      markets,
-      config.marketSnapshotTtlMs,
-      config.ranking,
-    ),
+    marketData,
+    history,
+    historyIngest,
+    paper,
+    researchRuns,
+    backtestRuns,
+    optimizations,
+    backfills,
+    // 调度器在没有 paper 账户时空转，因此默认装配是安全的。
+    paperScheduler: config.paper.enabled
+      ? new PaperTradingScheduler(paper, { intervalMs: config.paper.intervalMs })
+      : null,
   };
 }
 
@@ -34,9 +90,14 @@ export function createApp(services: AppServices): Express {
   const app = express();
   app.disable('x-powered-by');
   app.use(cors({ origin: ['http://127.0.0.1:5173', 'http://localhost:5173'] }));
-  app.use(express.json({ limit: '128kb' }));
-  app.use('/api/health', createHealthRouter(services.database, services.markets));
+  app.use(express.json({ limit: '2mb' }));
+  app.use('/api/health', createHealthRouter(services.database, services.markets, services.paper, services.paperScheduler));
   app.use('/api/markets', createMarketsRouter(services.marketData));
+  app.use('/api/data', createDataRouter(services.history, services.historyIngest, services.backfills, services.marketData));
+  app.use('/api/research', createResearchRouter(services.history, services.historyIngest, services.marketData, services.researchRuns));
+  app.use('/api/backtest', createBacktestRouter(services.history, services.historyIngest, services.backtestRuns));
+  app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.marketData));
+  app.use('/api/paper', createPaperRouter(services.paper, services.paperScheduler));
   app.use('/api', (_request, response) => {
     response.status(404).json({ detail: 'API 路径不存在' });
   });

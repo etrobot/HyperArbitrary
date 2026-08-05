@@ -1,4 +1,5 @@
 import type { AssetContext, MarketMetadata } from '../../../shared/types.js';
+import { HYPERLIQUID_REQUEST_TIMEOUT_MS } from '../../../shared/constants.js';
 
 interface RawMetaMarket {
   name?: unknown;
@@ -82,13 +83,17 @@ function parseContext(symbol: string, value: unknown): AssetContext | null {
 }
 
 export class HyperliquidClient {
-  constructor(private readonly infoUrl: string) {}
+  constructor(
+    private readonly infoUrl: string,
+    private readonly requestTimeoutMs = HYPERLIQUID_REQUEST_TIMEOUT_MS,
+  ) {}
 
   private async info<T>(body: Record<string, unknown>): Promise<T> {
     const response = await fetch(this.infoUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Hyperliquid Info API 请求失败：${response.status}`);
@@ -100,11 +105,14 @@ export class HyperliquidClient {
    * 元数据与实时上下文必须来自同一次响应：universe 与 assetCtxs 按下标对齐，
    * 分两次请求会在上架/下架时错位，因此不额外单独调用 `meta`。
    */
-  async metaAndAssetCtxs(): Promise<{
+  async metaAndAssetCtxs(dex: string | null = null): Promise<{
     markets: MarketMetadata[];
     contexts: Array<AssetContext | null>;
   }> {
-    const response = await this.info<unknown>({ type: 'metaAndAssetCtxs' });
+    const response = await this.info<unknown>({
+      type: 'metaAndAssetCtxs',
+      ...(dex ? { dex } : {}),
+    });
     if (!Array.isArray(response) || response.length < 2) {
       throw new Error('Hyperliquid metaAndAssetCtxs 返回格式无效');
     }
@@ -116,10 +124,55 @@ export class HyperliquidClient {
     if (meta.universe.length !== rawContexts.length) {
       throw new Error('Hyperliquid universe 与 asset contexts 长度不一致');
     }
-    const markets = meta.universe.map(parseMarket);
+    const markets = meta.universe.map((value) => {
+      const market = parseMarket(value);
+      const rawName = market.symbol;
+      const displaySymbol = rawName.replace(/^\w+:/, '');
+      return {
+        ...market,
+        marketType: dex ? 'hip3' as const : 'native' as const,
+        dex,
+        displaySymbol,
+      };
+    });
     const contexts = markets.map((market, index) =>
       parseContext(market.symbol, rawContexts[index]),
     );
     return { markets, contexts };
+  }
+
+  /** 同时取得原生和 HIP-3（当前官方 xyz DEX）市场，失败由调用方决定是否保留旧快照。 */
+  async allMetaAndAssetCtxs(hip3Dex = 'xyz'): Promise<{
+    markets: MarketMetadata[];
+    contexts: Array<AssetContext | null>;
+  }> {
+    const [native, hip3] = await Promise.all([
+      this.metaAndAssetCtxs(),
+      this.metaAndAssetCtxs(hip3Dex),
+    ]);
+    return {
+      markets: [...native.markets, ...hip3.markets],
+      contexts: [...native.contexts, ...hip3.contexts],
+    };
+  }
+
+  async candleSnapshot(symbol: string, startTime: number, endTime: number): Promise<unknown[]> {
+    const result = await this.info<unknown>({
+      type: 'candleSnapshot',
+      req: { coin: symbol, interval: '1h', startTime, endTime },
+    });
+    if (!Array.isArray(result)) throw new Error(`Hyperliquid candleSnapshot 返回格式无效：${symbol}`);
+    return result;
+  }
+
+  async fundingHistory(symbol: string, startTime: number, endTime: number): Promise<unknown[]> {
+    const result = await this.info<unknown>({
+      type: 'fundingHistory',
+      coin: symbol,
+      startTime,
+      endTime,
+    });
+    if (!Array.isArray(result)) throw new Error(`Hyperliquid fundingHistory 返回格式无效：${symbol}`);
+    return result;
   }
 }

@@ -3,9 +3,11 @@ import { test } from 'node:test';
 
 import type { AssetContext, MarketMetadata } from '../shared/types.js';
 import {
+  buildTopVolumeRankings,
   buildVolumeRankings,
   impactSpreadBps,
 } from '../backend/src/services/ranking.js';
+import { parseCandle, parseFunding } from '../backend/src/services/klineIngest.js';
 
 function market(symbol: string, overrides: Partial<MarketMetadata> = {}): MarketMetadata {
   return {
@@ -46,6 +48,17 @@ function context(
 
 const filters = { minDayNtlVlm: 10_000_000, maxSpreadBps: 8 };
 
+test('解析 candleSnapshot 并派生估算名义成交额', () => {
+  const row = parseCandle('BTC', { t: '1000', T: '3599999', o: '10', h: '12', l: '9', c: '11', v: '100' });
+  assert.equal(row?.timestamp, 1000);
+  assert.ok(Math.abs((row?.estimatedNotionalVolume ?? 0) - 100 * (12 + 9 + 11) / 3) < 1e-9);
+  assert.equal(parseCandle('BTC', { t: '1', T: '2', o: '0', h: '1', l: '1', c: '1', v: '1' }), null);
+});
+
+test('解析 fundingHistory 的 time/fundingRate 字段', () => {
+  assert.deepEqual(parseFunding('ETH', { time: '123', fundingRate: '0.0001' }), { symbol: 'ETH', timestamp: 123, fundingRate: 0.0001 });
+});
+
 test('impactSpreadBps 用 impactPxs 与中价计算价差', () => {
   const spread = impactSpreadBps(context('BTC', 1e9, 4));
   assert.ok(spread !== null);
@@ -72,6 +85,18 @@ test('按成交额降序排名并从 1 开始编号', () => {
       ['A', 3],
     ],
   );
+});
+
+test('研究排行直接取成交额 Top 50，不受成交额和 impact 门槛缩小', () => {
+  const markets = Array.from({ length: 60 }, (_, index) => market(`M${index}`, {
+    onlyIsolated: index === 0,
+  }));
+  const contexts = markets.map((item, index) => context(item.symbol, 60 - index, index === 0 ? 200 : 1));
+  const ranked = buildTopVolumeRankings({ markets, contexts, limit: 50 });
+  assert.equal(ranked.length, 50);
+  assert.equal(ranked[0]?.symbol, 'M0');
+  assert.equal(ranked.at(-1)?.symbol, 'M49');
+  assert.equal(ranked[0]?.spreadBps, 200);
 });
 
 test('成交额低于门槛的市场不入池，名次不是入池条件', () => {

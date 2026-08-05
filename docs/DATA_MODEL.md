@@ -9,7 +9,7 @@ Hyperliquid Info API
         v
 market_snapshots / asset_context_snapshots
         |
-        +--> market_rankings   （流动性过滤后的研究池）
+        +--> market_rankings   （成交额 Top 50 研究范围）
         +--> pair discovery
 
   fundingHistory                    candleSnapshot
@@ -45,7 +45,7 @@ market_snapshots / asset_context_snapshots
 | `max_leverage` | REAL | 最大杠杆 |
 | `margin_table_id` | INTEGER | 保证金表 ID |
 | `is_delisted` | INTEGER | 逻辑下架标记 |
-| `only_isolated` | INTEGER | 仅逐仓标记；此类市场无法参与组合保证金，默认排除出研究池 |
+| `only_isolated` | INTEGER | 仅逐仓标记；保留为研究/回测执行特征 |
 | `updated_at` | INTEGER | 更新时间戳 |
 
 ### `market_snapshots`
@@ -59,9 +59,9 @@ market_snapshots / asset_context_snapshots
 | `source` | TEXT | `hyperliquid-info` |
 | `universe_hash` | TEXT | universe 内容哈希 |
 | `universe_count` | INTEGER | universe 合约总数（含已下架） |
-| `eligible_count` | INTEGER | 通过流动性过滤、进入研究池的合约数 |
+| `eligible_count` | INTEGER | 按成交额排序后保存的 Top 50 合约数（历史字段名保留） |
 
-`universe_count` 与 `eligible_count` 必须分开记录：前者约 230 且缓慢增长，后者在默认门槛下通常是个位数到二十几，是回测口径的真正边界。
+`universe_count` 与 `eligible_count` 必须分开记录：前者是全量市场数，后者是当前快照实际保存的成交额 Top 50 数量，是回测口径的真正边界。
 
 ### `asset_context_snapshots`
 
@@ -93,7 +93,7 @@ market_snapshots / asset_context_snapshots
 
 ### `market_rankings`
 
-由某次资产上下文快照生成的研究池结果。该表保存"当时研究池是谁、如何排序"，不重新覆盖原始快照。
+由某次资产上下文快照生成的成交额 Top 50 结果。该表保存"当时 Top 50 是谁、如何排序"，不重新覆盖原始快照。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -180,17 +180,15 @@ market_snapshots / asset_context_snapshots
 
 ### 模拟交易表
 
-| 表 | 作用 |
-| --- | --- |
-| `paper_accounts` | 账户余额、权益、保证金和配置 |
-| `paper_positions` | 配对两腿当前仓位、均价、数量和未实现盈亏 |
-| `paper_orders` | 信号生成的模拟订单及状态 |
-| `paper_trades` | 实际模拟成交、手续费、funding 和滑点 |
-| `paper_equity_snapshots` | 账户权益时间序列 |
+`SCHEMA_VERSION = 3`，所有表均带有外键级联与唯一约束，只由 paper trading 服务写入，回测不碰这几张表。
 
-模拟交易表只由 paper trading 服务写入，回测只读行情并写入自己的结果表。
-
-`paper_orders` 需要 `(account_id, bar_timestamp, pair_key)` 唯一约束，用约束而不是应用层判断保证小时任务幂等。
+| 表 | 主键 / 唯一 | 核心字段 | 作用 |
+| --- | --- | --- | --- |
+| `paper_accounts` | `id` PK | `status`, `initial_capital`, `cash`, `realized_pnl`, `fees_paid`, `funding_paid`, `slippage_paid`, `config_json` | 账户余额、累积手续费/funding/滑点、杠杆与风控配置 |
+| `paper_positions` | `id` PK, `(account_id, pair_key)` UNIQUE | `leader`, `follower`, `side`, `leader_size`, `follower_size`, `leader_entry_px`, `follower_entry_px`, `notional`, `margin`, `funding_accrued`, `funding_settled_through`, `take_profit_pct`, `stop_loss_pct`, `max_hold_bars` | 配对两腿仓位（单行两腿）、均价、名义价值、保证金与已计提 funding |
+| `paper_orders` | `id` PK, `(account_id, bar_timestamp, pair_key)` UNIQUE | `intent`, `side`, `status`, `skip_reason`, `signal_z`, `requested_notional` | 模拟订单及跳过原因（保证同一 bar 同一配对只产生一笔订单） |
+| `paper_trades` | `id` PK | `order_id`, `position_id`, `action`, `side`, `exit_reason`, `leader_px`, `follower_px`, `notional`, `fees`, `slippage`, `funding`, `pnl`, `return_pct` | 实际模拟成交归因明细 |
+| `paper_equity_snapshots` | `(account_id, bar_timestamp)` PK | `captured_at`, `cash`, `equity`, `unrealized_pnl`, `margin_used`, `gross_notional`, `open_positions` | 账户权益时间序列（主键即「该 bar 已评估」标记） |
 
 ## 3. 版本与可复现性
 
