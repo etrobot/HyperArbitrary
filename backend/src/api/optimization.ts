@@ -6,6 +6,9 @@ import { DEFAULT_SEARCH_AXES } from '../optimization/searchSpace.js';
 import type { HistoryIngestService, MarketHistoryRepository } from '../services/klineIngest.js';
 import type { MarketDataService } from '../services/marketData.js';
 import type { BacktestSeries } from '../backtest/portfolioEngine.js';
+import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
+import { PORTFOLIO_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 
 export function createOptimizationRouter(
   history: MarketHistoryRepository,
@@ -25,8 +28,11 @@ export function createOptimizationRouter(
       const symbolList = [...symbols];
       const endTime = typeof body?.endTime === 'number' ? body.endTime : Date.now();
       const startTime = typeof body?.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
-      if (body?.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime });
+      const requiredBars = 60;
+      if (body?.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
       const bars = history.candles(symbolList, startTime, endTime);
+      const readiness = inspectCandleReadiness({ bars, symbols: symbolList, requiredBars, endTime });
+      if (!readiness.ready) return response.status(422).json({ detail: '回补后行情仍不满足寻优 bar 数量或新鲜度要求', readiness });
       const barsBySymbol = new Map<string, typeof bars>();
       for (const bar of bars) {
         const list = barsBySymbol.get(bar.symbol) ?? [];
@@ -38,22 +44,27 @@ export function createOptimizationRouter(
         bars: barsBySymbol.get(symbol) ?? [],
         funding: history.funding(symbol, startTime, endTime),
       }));
-      if (series.some((s) => s.bars.length < 60)) return response.status(422).json({ detail: '行情不足 60 小时，无法寻优' });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
       const baseConfig = { ...DEFAULT_PORTFOLIO_CONFIG, ...((body?.baseConfig as Partial<PortfolioBacktestConfig> | undefined) ?? {}) };
       const axes = (Array.isArray(body?.axes) ? body.axes as OptimizationAxis[] : DEFAULT_SEARCH_AXES).filter((a) => AXIS_KEYS.has(a.key));
       const options = (body?.options ?? {}) as object;
+      const strategyVersion = typeof body?.strategyVersion === 'string' ? body.strategyVersion : PORTFOLIO_STRATEGY_VERSION;
+      const datasetVersion = coverage.datasetVersion ?? (typeof body?.datasetVersion === 'string' ? body.datasetVersion : null);
+      const cacheKey = JSON.stringify({ operation: 'optimization', userKey: typeof body?.cacheKey === 'string' ? body.cacheKey : null, pairs: pairs.map((pair) => pair.pairId).sort(), symbols: [...symbolList].sort(), baseConfig, axes, options, strategyVersion, datasetVersion, dataCutoff: endTime, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
       const runId = await manager.run({
         pairs,
         series,
         baseConfig,
         axes: axes.length ? axes : DEFAULT_SEARCH_AXES,
         options,
-        cacheKey: typeof body?.cacheKey === 'string' ? body.cacheKey : undefined,
-        strategyVersion: typeof body?.strategyVersion === 'string' ? body.strategyVersion : 'lead-lag-portfolio-v1',
-        datasetVersion: typeof body?.datasetVersion === 'string' ? body.datasetVersion : null,
+        cacheKey,
+        strategyVersion,
+        datasetVersion,
         dataCutoff: endTime,
       });
-      return response.status(201).json({ id: runId });
+      const state = manager.get(runId);
+      if (state?.status === 'completed' && state.result) return response.status(200).json({ id: runId, status: 'completed', cacheHit: true, result: state.result });
+      return response.status(202).json({ id: runId, status: 'running' });
     } catch (error) {
       return next(error);
     }

@@ -14,9 +14,12 @@ import {
   DEFAULT_SL_SIGMA_MULT,
   DEFAULT_TP_SIGMA_MULT,
   HOUR_MS,
+  PORTFOLIO_STRATEGY_VERSION,
+  TREND_CONFIG_VERSION,
 } from '../../../shared/constants.js';
-import { TrendCache } from '../features/trendCache.js';
 import { trendFilterAllows } from '../features/trend.js';
+import { executionPriceFromContext, getBacktestPairFeatures, markPriceFromContext, pairTrendAdjustmentFor, trendProfileFromContext, type BacktestContext } from './context.js';
+import { getBacktestContext } from './contextCache.js';
 import type {
   CandleBar,
   FundingBar,
@@ -34,7 +37,6 @@ import { computePortfolioMetrics } from './metrics.js';
 import {
   evaluatePairExit,
   evaluateShockSignal,
-  pairBeta,
   pairGrossReturn,
   resolveMaxHoldBars,
   sidesForRelation,
@@ -89,9 +91,12 @@ interface PairRuntime {
   pair: PairResearchResult;
   /** 配对共同时间线（两腿都有 bar） */
   localTs: number[];
-  leaderReturns: number[];
-  followerReturns: number[];
-  localIndexByGlobal: Map<number, number>;
+  leaderReturns: Float64Array;
+  followerReturns: Float64Array;
+  signalVolatility: Float64Array;
+  localIndexByGlobal: Int32Array;
+  leaderSymbolIndex: number;
+  followerSymbolIndex: number;
   beta: number;
   maxHold: number;
   sigmaSpread: number;
@@ -142,83 +147,62 @@ export function runPortfolioBacktest(input: {
   foldWindows?: PortfolioFoldWindow[];
   datasetVersion?: string | null;
   dataCutoff?: number | null;
+  context?: BacktestContext;
+  progress?: (progress: number) => void;
+  strategyVersion?: string;
 }): PortfolioBacktestResult {
   const config = { ...DEFAULT_PORTFOLIO_CONFIG, ...input.config };
-  const seriesBySymbol = new Map(input.series.map((s) => [s.symbol, s]));
-  const barsBySymbol = new Map<string, Map<number, CandleBar>>();
-  const fundingBySymbol = new Map<string, Map<number, number>>();
-  const allTimestamps = new Set<number>();
-  for (const series of input.series) {
-    const sorted = [...series.bars].sort((a, b) => a.timestamp - b.timestamp);
-    const map = new Map<number, CandleBar>();
-    for (const bar of sorted) map.set(bar.timestamp, bar);
-    barsBySymbol.set(series.symbol, map);
-    for (const bar of sorted) allTimestamps.add(bar.timestamp);
-    const fundingMap = new Map<number, number>();
-    for (const row of series.funding ?? []) fundingMap.set(row.timestamp, row.fundingRate);
-    fundingBySymbol.set(series.symbol, fundingMap);
-  }
-  let globalTimestamps = [...allTimestamps].sort((a, b) => a - b);
+  const context = input.context ?? getBacktestContext({ series: input.series, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff, featureConfigVersion: JSON.stringify({ features: config.features }), window: input.window });
+  const fundingBySymbol = context.fundingBySymbol;
+  let globalTimestamps = [...context.timestamps];
   const window = input.window;
   if (window) {
     globalTimestamps = globalTimestamps.filter((t) => t >= window.start && t < window.end);
   }
+  // Window-local beta and sigma must not incorporate returns from a later
+  // validation/test window. The shared Context may contain the full cutoff
+  // dataset, but pair features are cached separately up to this boundary.
+  const featureEnd = window?.end;
 
   // 只保留字段齐备（含 lag/sign/score）的配对
   const validPairs = input.pairs.filter((p) => Number.isInteger(p.lagBars) && p.lagBars > 0 && (p.relationSign === 1 || p.relationSign === -1));
   const runtimes: PairRuntime[] = validPairs.flatMap((pair) => {
-    const leaderMap = barsBySymbol.get(pair.leader);
-    const followerMap = barsBySymbol.get(pair.follower);
-    if (!leaderMap || !followerMap) return [];
-    const localTs = globalTimestamps.filter((t) => leaderMap.has(t) && followerMap.has(t));
-    if (localTs.length < 30) return [];
-    const leaderReturns: number[] = [];
-    const followerReturns: number[] = [];
-    for (let i = 1; i < localTs.length; i += 1) {
-      const pl = leaderMap.get(at(localTs, i - 1))!.close;
-      const cl = leaderMap.get(at(localTs, i))!.close;
-      const pf = followerMap.get(at(localTs, i - 1))!.close;
-      const cf = followerMap.get(at(localTs, i))!.close;
-      leaderReturns.push(pl > 0 && cl > 0 ? Math.log(cl / pl) : 0);
-      followerReturns.push(pf > 0 && cf > 0 ? Math.log(cf / pf) : 0);
-    }
-    const beta = pairBeta(followerReturns, leaderReturns);
+    const features = getBacktestPairFeatures(context, pair, featureEnd);
+    if (!features) return [];
+    const localTs = Array.from(features.globalIndices, (index) => context.timestamps[index]!);
     const maxHold = resolveMaxHoldBars(pair.lagBars, config.maxHoldBars);
-    const spread = followerReturns.map((f, i) => f - beta * at(leaderReturns, i));
-    const sigmaSpread = spread.length ? Math.sqrt(spread.reduce((s, v) => s + v * v, 0) / spread.length) : 0;
     const { side, leaderDirection, followerDirection } = sidesForRelation(pair.relationSign);
-    const localIndexByGlobal = new Map<number, number>();
-    for (let i = 0; i < localTs.length; i += 1) localIndexByGlobal.set(at(localTs, i), i);
+    const leaderSymbolIndex = context.symbols.indexOf(pair.leader);
+    const followerSymbolIndex = context.symbols.indexOf(pair.follower);
     return [{
       pair,
       localTs,
-      leaderReturns,
-      followerReturns,
-      localIndexByGlobal,
-      beta,
+      leaderReturns: features.leaderReturns,
+      followerReturns: features.followerReturns,
+      signalVolatility: features.signalVolatility,
+      localIndexByGlobal: features.localIndexByGlobal,
+      leaderSymbolIndex,
+      followerSymbolIndex,
+      beta: features.beta,
       maxHold,
-      sigmaSpread,
-      takeProfit: config.takeProfitSigmaMult * sigmaSpread * Math.sqrt(maxHold),
-      stopLoss: config.stopLossSigmaMult * sigmaSpread * Math.sqrt(maxHold),
+      sigmaSpread: features.sigmaSpread,
+      takeProfit: config.takeProfitSigmaMult * features.sigmaSpread * Math.sqrt(maxHold),
+      stopLoss: config.stopLossSigmaMult * features.sigmaSpread * Math.sqrt(maxHold),
       side,
       leaderDirection,
       followerDirection,
     }];
   });
-  const trendCache = new TrendCache();
   const trendsAt = (symbol: string, timestamp: number): TrendProfile | null => {
-    const series = seriesBySymbol.get(symbol);
-    if (!series) return null;
-    const bars = [...series.bars].filter((b) => b.timestamp <= timestamp);
-    if (bars.length < 24) return null;
-    return trendCache.profile(symbol, timestamp, bars, series.funding);
+    const globalIndex = context.timestampIndex.get(timestamp);
+    return globalIndex === undefined ? null : trendProfileFromContext(context, symbol, globalIndex);
   };
 
   const trendAdjust = (pair: PairResearchResult, timestamp: number): number | null => {
-    const follower = trendsAt(pair.follower, timestamp);
-    const leader = trendsAt(pair.leader, timestamp);
-    if (!follower || !leader) return 0;
-    return 0.7 * follower.score + 0.7 * (follower.direction === (pair.relationSign > 0 ? 'up' : 'down') ? 0.5 : -0.5) + 0.3 * leader.score;
+    const features = getBacktestPairFeatures(context, pair, featureEnd);
+    const globalIndex = context.timestampIndex.get(timestamp);
+    if (!features || globalIndex === undefined) return 0;
+    return pairTrendAdjustmentFor(context, features, pair.relationSign, globalIndex);
   };
 
   const open: OpenPosition[] = [];
@@ -231,21 +215,18 @@ export function runPortfolioBacktest(input: {
   const trendAgg = new Map<string, TrendContribution>();
 
   let cash = config.initialCapital;
+  let fundingSamples = 0;
+  let missingFundingSamples = 0;
   const takerFee = (notional: number): number => Math.abs(notional) * config.feeRate;
   const slippageCost = (notional: number): number => Math.abs(notional) * (config.slippageBps / 10_000);
 
   const markPrice = (symbol: string, timestamp: number): number | null => {
-    const map = barsBySymbol.get(symbol);
-    if (!map) return null;
-    const exact = map.get(timestamp);
-    if (exact) return exact.close;
-    // 退回到 <= timestamp 的最近 bar 收盘价
-    let best: CandleBar | null = null;
-    for (const [t, bar] of map) if (t <= timestamp && (!best || t > best.timestamp)) best = bar;
-    return best?.close ?? null;
+    return markPriceFromContext(context, symbol, timestamp);
   };
 
-  const currentEquity = (timestamp: number): number => {
+  let pendingForNext: PendingEntry[] = [];
+
+  const unrealizedPnl = (timestamp: number): number => {
     let unrealized = 0;
     for (const pos of open) {
       const cl = markPrice(pos.pair.pair.leader, timestamp);
@@ -256,27 +237,39 @@ export function runPortfolioBacktest(input: {
         unrealized += gl + gf + pos.funding;
       }
     }
-    return cash + unrealized;
+    return unrealized;
   };
 
-  const symbolNetExposure = (timestamp: number): Map<string, number> => {
-    const net = new Map<string, number>();
+  const currentEquity = (timestamp: number): number => {
+    const openMargins = open.reduce((sum, pos) => sum + pos.margin, 0);
+    const pendingMargins = pendingForNext.reduce((sum, entry) => sum + entry.margin, 0);
+    // Pending entry costs are reserved before the next-bar fill. Include the
+    // reservation in equity so a queued order cannot make equity appear higher
+    // than the amount available after its known execution costs.
+    return cash + openMargins + pendingMargins - pendingExecutionCosts + unrealizedPnl(timestamp);
+  };
+
+  const symbolNetExposure = (): Float64Array => {
+    const net = new Float64Array(context.symbols.length);
     for (const pos of open) {
-      net.set(pos.pair.pair.leader, (net.get(pos.pair.pair.leader) ?? 0) + pos.leaderNotional * pos.leaderDirection);
-      net.set(pos.pair.pair.follower, (net.get(pos.pair.pair.follower) ?? 0) + pos.followerNotional * pos.followerDirection);
+      net[pos.pair.leaderSymbolIndex] = net[pos.pair.leaderSymbolIndex]! + pos.leaderNotional * pos.leaderDirection;
+      net[pos.pair.followerSymbolIndex] = net[pos.pair.followerSymbolIndex]! + pos.followerNotional * pos.followerDirection;
     }
     return net;
   };
 
-  let pendingForNext: PendingEntry[] = [];
+  // Margins are removed immediately when an entry is queued. Fees and
+  // slippage are paid at the next bar's fill, but must be reserved now so
+  // multiple pending entries cannot oversubscribe cash.
+  let pendingExecutionCosts = 0;
 
   for (let p = 0; p < globalTimestamps.length; p += 1) {
     const timestamp = at(globalTimestamps, p);
 
     // A. 兑现上一根 bar 决定的开仓：以当前 bar 开盘价成交。
     for (const entry of pendingForNext) {
-      const leaderOpen = markPrice(entry.pair.pair.leader, timestamp);
-      const followerOpen = markPrice(entry.pair.pair.follower, timestamp);
+      const leaderOpen = executionPriceFromContext(context, entry.pair.pair.leader, timestamp);
+      const followerOpen = executionPriceFromContext(context, entry.pair.pair.follower, timestamp);
       if (leaderOpen === null || followerOpen === null) {
         skipReasons.missing_price = (skipReasons.missing_price ?? 0) + 1;
         cash += entry.margin; // 归还占用的保证金
@@ -303,14 +296,18 @@ export function runPortfolioBacktest(input: {
       cash -= entry.entryFee + entry.entrySlippage;
     }
     pendingForNext = [];
+    pendingExecutionCosts = 0;
 
     // B. 结算 funding 并检查平仓（先平仓）。
     for (let i = open.length - 1; i >= 0; i -= 1) {
       const pos = at(open, i);
       if (p < pos.entryGlobalIndex) continue;
-      const leaderRate = fundingBySymbol.get(pos.pair.pair.leader)?.get(timestamp) ?? 0;
-      const followerRate = fundingBySymbol.get(pos.pair.pair.follower)?.get(timestamp) ?? 0;
-      pos.funding += -(pos.leaderNotional * pos.leaderDirection * leaderRate + pos.followerNotional * pos.followerDirection * followerRate);
+      const leaderRate = fundingBySymbol.get(pos.pair.pair.leader)?.get(timestamp);
+      const followerRate = fundingBySymbol.get(pos.pair.pair.follower)?.get(timestamp);
+      fundingSamples += 2;
+      if (leaderRate === undefined) missingFundingSamples += 1;
+      if (followerRate === undefined) missingFundingSamples += 1;
+      pos.funding += -(pos.leaderNotional * pos.leaderDirection * (leaderRate ?? 0) + pos.followerNotional * pos.followerDirection * (followerRate ?? 0));
       const cl = markPrice(pos.pair.pair.leader, timestamp);
       const cf = markPrice(pos.pair.pair.follower, timestamp);
       if (cl === null || cf === null) continue;
@@ -379,7 +376,9 @@ export function runPortfolioBacktest(input: {
     // C. 开仓决策（信号用上一根 bar 数据，下一根 bar 成交）。
     if (p < globalTimestamps.length - 1) {
       const equityNow = currentEquity(timestamp);
-      const netExp = symbolNetExposure(timestamp);
+      const netExp = symbolNetExposure();
+      const globalIndex = context.timestampIndex.get(timestamp);
+      if (globalIndex === undefined) continue;
       let grossNotionalNow = open.reduce((s, pos) => s + pos.notional, 0);
       // 过滤已持仓或已排队的配对
       const openPairIds = new Set(open.map((pos) => pos.pair.pair.pairId));
@@ -387,13 +386,16 @@ export function runPortfolioBacktest(input: {
       const ranked: Array<{ runtime: PairRuntime; rank: number; trendAdj: number; allowed: boolean }> = [];
       for (const runtime of runtimes) {
         if (openPairIds.has(runtime.pair.pairId) || pendingPairIds.has(runtime.pair.pairId)) continue;
-        const localIdx = runtime.localIndexByGlobal.get(timestamp);
-        if (localIdx === undefined) continue;
+        const localIdx = runtime.localIndexByGlobal[globalIndex]!;
+        if (localIdx < 0) continue;
         const signal = evaluateShockSignal({
           leaderReturns: runtime.leaderReturns,
-          index: localIdx - 1,
+          index: localIdx,
           signalZ: config.signalZ,
           relationSign: runtime.pair.relationSign,
+          // signalVolatility[i] is the volatility of returns before return i,
+          // matching evaluateShockSignal's window for the current shock.
+          precomputedVolatility: runtime.signalVolatility[localIdx],
         });
         if (!signal.triggered) continue;
         const trendAdj = trendAdjust(runtime.pair, timestamp) ?? 0;
@@ -416,12 +418,14 @@ export function runPortfolioBacktest(input: {
         const notional = equityNow * config.positionPct;
         if (notional <= 0) continue;
         const margin = notional / Math.max(1e-9, config.leverage);
-        if (cash - margin - takerFee(notional) - slippageCost(notional) < 0) { skipReasons.insufficient_cash = (skipReasons.insufficient_cash ?? 0) + 1; continue; }
+        const entryFee = takerFee(notional);
+        const entrySlippage = slippageCost(notional);
+        if (cash - pendingExecutionCosts - margin - entryFee - entrySlippage < 0) { skipReasons.insufficient_cash = (skipReasons.insufficient_cash ?? 0) + 1; continue; }
         if ((grossNotionalNow + notional) / equityNow > config.grossNotionalPct) { skipReasons.gross_notional = (skipReasons.gross_notional ?? 0) + 1; continue; }
         // 单标的净额化风控
         const { leaderNotional, followerNotional } = splitPairNotional(notional, runtime.beta);
-        const leaderNetAfter = Math.abs((netExp.get(runtime.pair.leader) ?? 0) + leaderNotional * runtime.leaderDirection);
-        const followerNetAfter = Math.abs((netExp.get(runtime.pair.follower) ?? 0) + followerNotional * runtime.followerDirection);
+        const leaderNetAfter = Math.abs(netExp[runtime.leaderSymbolIndex]! + leaderNotional * runtime.leaderDirection);
+        const followerNetAfter = Math.abs(netExp[runtime.followerSymbolIndex]! + followerNotional * runtime.followerDirection);
         if (leaderNetAfter > config.maxSymbolExposurePct * equityNow || followerNetAfter > config.maxSymbolExposurePct * equityNow) {
           skipReasons.symbol_exposure = (skipReasons.symbol_exposure ?? 0) + 1;
           continue;
@@ -436,18 +440,21 @@ export function runPortfolioBacktest(input: {
           followerDirection: runtime.followerDirection,
           side: runtime.side,
           margin,
-          entryFee: takerFee(notional),
-          entrySlippage: slippageCost(notional),
+          entryFee,
+          entrySlippage,
         });
         cash -= margin; // 占用保证金
+        pendingExecutionCosts += entryFee + entrySlippage;
         grossNotionalNow += notional;
+        netExp[runtime.leaderSymbolIndex] = netExp[runtime.leaderSymbolIndex]! + leaderNotional * runtime.leaderDirection;
+        netExp[runtime.followerSymbolIndex] = netExp[runtime.followerSymbolIndex]! + followerNotional * runtime.followerDirection;
       }
     }
 
     // D. 标记权益。
     const equityNow = currentEquity(timestamp);
     const grossNotional = open.reduce((s, pos) => s + pos.notional, 0);
-    const unrealized = equityNow - cash;
+    const unrealized = unrealizedPnl(timestamp);
     equity.push({
       timestamp,
       equity: equityNow,
@@ -456,6 +463,9 @@ export function runPortfolioBacktest(input: {
       grossNotional,
       openPositions: open.length + pendingForNext.length,
     });
+    if (input.progress && (p === globalTimestamps.length - 1 || p % Math.max(1, Math.floor(globalTimestamps.length / 20)) === 0)) {
+      input.progress((p + 1) / Math.max(1, globalTimestamps.length));
+    }
   }
 
   // 数据结束：强制平仓
@@ -464,8 +474,12 @@ export function runPortfolioBacktest(input: {
     const lastIdx = globalTimestamps.length - 1;
     for (let i = open.length - 1; i >= 0; i -= 1) {
       const pos = at(open, i);
-      const cl = markPrice(pos.pair.pair.leader, lastTs) ?? pos.entryLeader;
-      const cf = markPrice(pos.pair.pair.follower, lastTs) ?? pos.entryFollower;
+      const cl = markPrice(pos.pair.pair.leader, lastTs);
+      const cf = markPrice(pos.pair.pair.follower, lastTs);
+      if (cl === null || cf === null) {
+        skipReasons.missing_price = (skipReasons.missing_price ?? 0) + 1;
+        continue;
+      }
       const grossReturn = pairGrossReturn({
         leaderNotional: pos.leaderNotional, followerNotional: pos.followerNotional,
         leaderDirection: pos.leaderDirection, followerDirection: pos.followerDirection,
@@ -490,7 +504,7 @@ export function runPortfolioBacktest(input: {
       open.splice(i, 1);
     }
     const finalEquity = currentEquity(lastTs);
-    equity[equity.length - 1] = { ...equity.at(-1)!, equity: finalEquity, cash, unrealizedPnl: finalEquity - cash, grossNotional: 0, openPositions: 0 };
+    equity[equity.length - 1] = { ...equity.at(-1)!, equity: finalEquity, cash, unrealizedPnl: unrealizedPnl(lastTs), grossNotional: 0, openPositions: 0 };
   }
 
   const finalCapital = equity.length ? equity.at(-1)!.equity : config.initialCapital;
@@ -509,6 +523,8 @@ export function runPortfolioBacktest(input: {
   if (trades.length < 10) warnings.push(`交易数过少（${trades.length}），样本外结论不可靠`);
   if (metrics.costShareOfGrossPnl !== null && metrics.costShareOfGrossPnl > 0.5) warnings.push('成本占毛利比例过高，扣除成本后策略可能无利可图');
   if (runTimesConstrained(trades, config)) warnings.push('持有期与 lag 不匹配，超时窗口主导平仓');
+  const fundingMissingRate = fundingSamples ? missingFundingSamples / fundingSamples : null;
+  if (fundingMissingRate !== null && fundingMissingRate > 0) warnings.push(`funding 数据缺失率 ${(fundingMissingRate * 100).toFixed(2)}%，缺失小时按 0 计入但未进行回填`);
 
   return {
     config,
@@ -521,8 +537,12 @@ export function runPortfolioBacktest(input: {
     pairContributions: [...pairAgg.values()].sort((a, b) => b.pnl - a.pnl),
     trendContributions: [...trendAgg.values()].sort((a, b) => b.pnl - a.pnl),
     warnings,
+    fundingMissingRate,
     datasetVersion: input.datasetVersion ?? null,
     dataCutoff: input.dataCutoff ?? null,
+    strategyVersion: input.strategyVersion ?? PORTFOLIO_STRATEGY_VERSION,
+    featureEngineVersion: context.featureEngineVersion,
+    trendConfigVersion: TREND_CONFIG_VERSION,
   };
 }
 

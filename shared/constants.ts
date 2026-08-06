@@ -1,6 +1,10 @@
 export const APP_NAME = 'HyperArbitrary';
 export const APP_VERSION = '0.1.0';
 
+/** Result/cache namespaces. Bump strategy when statistical or trading semantics change. */
+export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v2';
+export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v5';
+
 export const DEFAULT_PORT = 8000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 60_000;
 
@@ -112,7 +116,7 @@ export const TREND_CONFIG_VERSION = 'trend-1h-v1';
 export const DEFAULT_TP_SIGMA_MULT = 2.0;
 export const DEFAULT_SL_SIGMA_MULT = 2.5;
 /** 单标的净名义敞口上限（占权益比例） */
-export const DEFAULT_PORTFOLIO_SYMBOL_EXPOSURE_PCT = 0.5;
+export const DEFAULT_PORTFOLIO_SYMBOL_EXPOSURE_PCT = 0.3;
 /** 总名义敞口上限（占权益比例） */
 export const DEFAULT_PORTFOLIO_GROSS_NOTIONAL_PCT = 2.0;
 /** 成本压力测试档位 */

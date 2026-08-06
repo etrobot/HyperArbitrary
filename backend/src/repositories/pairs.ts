@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import type { ResearchConfig, ResearchResult } from '../../../shared/types.js';
+import type { ResearchConfig, ResearchResult, RollingResearchResult } from '../../../shared/types.js';
 import type { DatabaseClient } from '../db/client.js';
 
 interface RunRow {
@@ -8,6 +8,9 @@ interface RunRow {
   created_at: number;
   config_json: string;
   result_json: string;
+  strategy_version: string | null;
+  dataset_version: string | null;
+  data_cutoff: number | null;
 }
 
 /**
@@ -23,27 +26,37 @@ interface RunRow {
 export class ResearchRunRepository {
   constructor(private readonly database: DatabaseClient) {}
 
-  save(config: ResearchConfig, result: ResearchResult): string {
+  save(config: ResearchConfig, result: ResearchResult | RollingResearchResult): string {
     const id = randomUUID();
     this.database.db.prepare(`
-      INSERT INTO research_runs (id, created_at, config_json, result_json)
-      VALUES (?, ?, ?, ?)
-    `).run(id, Date.now(), JSON.stringify(config), JSON.stringify(result));
+      INSERT INTO research_runs (id, created_at, status, progress, data_cutoff, dataset_version, strategy_version, stage, config_json, result_json)
+      VALUES (?, ?, 'completed', 1, ?, ?, ?, 'completed', ?, ?)
+    `).run(id, Date.now(), result.dataCutoff ?? null, result.datasetVersion ?? null, result.strategyVersion ?? null, JSON.stringify(config), JSON.stringify(result));
     return id;
   }
 
   /** 返回不超过 `maxAgeMs` 的最近一次结果；过期或没有记录时返回 null。 */
-  latest(maxAgeMs?: number): { id: string; createdAt: number; result: ResearchResult } | null {
+  latest(maxAgeMs?: number, config?: ResearchConfig, meta?: { strategyVersion?: string | null; datasetVersion?: string | null; dataCutoff?: number | null }): { id: string; createdAt: number; result: ResearchResult | RollingResearchResult } | null {
+    const configJson = config ? JSON.stringify(config) : null;
+    const strategyVersion = meta?.strategyVersion ?? null;
+    const datasetVersion = meta?.datasetVersion ?? null;
+    const dataCutoff = meta?.dataCutoff ?? null;
     const row = this.database.db
-      .prepare('SELECT * FROM research_runs ORDER BY created_at DESC LIMIT 1')
-      .get() as RunRow | undefined;
+      .prepare(`SELECT * FROM research_runs
+        WHERE status = 'completed' AND result_json IS NOT NULL AND result_json <> ''
+          AND (? IS NULL OR config_json = ?)
+          AND (? IS NULL OR strategy_version = ?)
+          AND (? IS NULL OR dataset_version = ?)
+          AND (? IS NULL OR data_cutoff = ?)
+        ORDER BY created_at DESC LIMIT 1`)
+      .get(configJson, configJson, strategyVersion, strategyVersion, datasetVersion, datasetVersion, dataCutoff, dataCutoff) as RunRow | undefined;
     if (!row) return null;
     if (maxAgeMs !== undefined && Date.now() - row.created_at > maxAgeMs) return null;
     try {
       return {
         id: row.id,
         createdAt: row.created_at,
-        result: JSON.parse(row.result_json) as ResearchResult,
+        result: JSON.parse(row.result_json) as ResearchResult | RollingResearchResult,
       };
     } catch {
       // 结果 JSON 损坏时当作没有缓存，让调用方重新扫描。

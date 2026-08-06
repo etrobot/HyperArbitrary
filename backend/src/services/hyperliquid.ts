@@ -1,5 +1,34 @@
 import type { AssetContext, MarketMetadata } from '../../../shared/types.js';
-import { HYPERLIQUID_REQUEST_TIMEOUT_MS } from '../../../shared/constants.js';
+import { CANDLE_PAGE_LIMIT, HYPERLIQUID_REQUEST_TIMEOUT_MS } from '../../../shared/constants.js';
+
+const INFO_RATE_LIMIT_WEIGHT = 1_200;
+const INFO_RATE_LIMIT_REFILL_PER_MS = INFO_RATE_LIMIT_WEIGHT / 60_000;
+const FUNDING_PAGE_LIMIT = 500;
+const RATE_LIMIT_RETRIES = 4;
+const MIN_RATE_LIMIT_RETRY_MS = 1_000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function requestedHours(body: Record<string, unknown>): number {
+  const request = body.req as Record<string, unknown> | undefined;
+  const startTime = Number(request?.startTime ?? body.startTime);
+  const endTime = Number(request?.endTime ?? body.endTime);
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) return 1;
+  return Math.max(1, Math.ceil((endTime - startTime) / (60 * 60 * 1_000)));
+}
+
+/**
+ * Hyperliquid 的 Info API 按返回条数额外计权重，不能只按请求次数限速。
+ * 这里按一页可能返回的最大条数预留权重，避免并发分页把 IP 限额打满。
+ */
+function estimatedInfoWeight(body: Record<string, unknown>): number {
+  const hours = requestedHours(body);
+  if (body.type === 'candleSnapshot') return 20 + Math.ceil(Math.min(hours, CANDLE_PAGE_LIMIT) / 60);
+  if (body.type === 'fundingHistory') return 20 + Math.ceil(Math.min(hours, FUNDING_PAGE_LIMIT) / 20);
+  return 20;
+}
 
 interface RawMetaMarket {
   name?: unknown;
@@ -83,22 +112,55 @@ function parseContext(symbol: string, value: unknown): AssetContext | null {
 }
 
 export class HyperliquidClient {
+  private availableInfoWeight = INFO_RATE_LIMIT_WEIGHT;
+  private lastInfoWeightUpdate = Date.now();
+
   constructor(
     private readonly infoUrl: string,
     private readonly requestTimeoutMs = HYPERLIQUID_REQUEST_TIMEOUT_MS,
   ) {}
 
-  private async info<T>(body: Record<string, unknown>): Promise<T> {
-    const response = await fetch(this.infoUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
-    if (!response.ok) {
-      throw new Error(`Hyperliquid Info API 请求失败：${response.status}`);
+  private async reserveInfoWeight(weight: number): Promise<void> {
+    for (;;) {
+      const now = Date.now();
+      this.availableInfoWeight = Math.min(
+        INFO_RATE_LIMIT_WEIGHT,
+        this.availableInfoWeight + (now - this.lastInfoWeightUpdate) * INFO_RATE_LIMIT_REFILL_PER_MS,
+      );
+      this.lastInfoWeightUpdate = now;
+      if (this.availableInfoWeight >= weight) {
+        this.availableInfoWeight -= weight;
+        return;
+      }
+      const waitMs = (weight - this.availableInfoWeight) / INFO_RATE_LIMIT_REFILL_PER_MS;
+      await delay(Math.max(50, Math.ceil(waitMs)));
     }
-    return (await response.json()) as T;
+  }
+
+  private async info<T>(body: Record<string, unknown>): Promise<T> {
+    const weight = estimatedInfoWeight(body);
+    for (let attempt = 0; attempt <= RATE_LIMIT_RETRIES; attempt += 1) {
+      await this.reserveInfoWeight(weight);
+      const response = await fetch(this.infoUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+      });
+      if (response.status === 429 && attempt < RATE_LIMIT_RETRIES) {
+        const retryAfterSeconds = Number(response.headers.get('retry-after'));
+        const retryAfterMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+          ? retryAfterSeconds * 1_000
+          : MIN_RATE_LIMIT_RETRY_MS * 2 ** attempt;
+        await delay(Math.max(MIN_RATE_LIMIT_RETRY_MS, retryAfterMs));
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(`Hyperliquid Info API 请求失败：${response.status}`);
+      }
+      return (await response.json()) as T;
+    }
+    throw new Error('Hyperliquid Info API 请求因限流重试耗尽');
   }
 
   /**

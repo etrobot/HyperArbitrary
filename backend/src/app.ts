@@ -89,7 +89,7 @@ export function createServices(): AppServices {
 export function createApp(services: AppServices): Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(cors({ origin: ['http://127.0.0.1:5173', 'http://localhost:5173'] }));
+  app.use(cors({ origin: ['http://127.0.0.1:5180', 'http://localhost:5180'] }));
   app.use(express.json({ limit: '2mb' }));
   app.use('/api/health', createHealthRouter(services.database, services.markets, services.paper, services.paperScheduler));
   app.use('/api/markets', createMarketsRouter(services.marketData));

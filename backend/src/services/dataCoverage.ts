@@ -4,11 +4,68 @@ import {
   HISTORY_END_DRIFT_MS,
   HOUR_MS,
 } from '../../../shared/constants.js';
-import type { DataCoverage, DataGap, SymbolCoverage } from '../../../shared/types.js';
+import type { CandleBar, DataCoverage, DataGap, SymbolCoverage } from '../../../shared/types.js';
 
 export interface CoverageRow {
   symbol: string;
   timestamp: number;
+}
+
+export interface CandleReadinessSymbol {
+  symbol: string;
+  barCount: number;
+  latestTimestamp: number | null;
+  enoughBars: boolean;
+  fresh: boolean;
+  missingBars: number;
+  staleByMs: number | null;
+}
+
+export interface CandleReadiness {
+  ready: boolean;
+  requiredBars: number;
+  freshnessMs: number;
+  endTime: number;
+  symbols: CandleReadinessSymbol[];
+}
+
+/**
+ * 运行前的最小行情门槛：只统计已收盘、位于请求窗口内的有效 candle。
+ * 数量和新鲜度分开报告，调用方可以在回补后明确决定继续、筛掉标的或返回 422。
+ */
+export function inspectCandleReadiness(input: {
+  bars: CandleBar[];
+  symbols: string[];
+  requiredBars: number;
+  endTime: number;
+  freshnessMs?: number;
+}): CandleReadiness {
+  const freshnessMs = input.freshnessMs ?? HISTORY_END_DRIFT_MS;
+  const requiredBars = Math.max(1, Math.trunc(input.requiredBars));
+  const bySymbol = new Map<string, CandleBar[]>();
+  for (const bar of input.bars) {
+    if (bar.timestamp >= input.endTime || bar.closeTimestamp >= input.endTime) continue;
+    const rows = bySymbol.get(bar.symbol);
+    if (rows) rows.push(bar);
+    else bySymbol.set(bar.symbol, [bar]);
+  }
+  const symbols = input.symbols.map((symbol) => {
+    const rows = bySymbol.get(symbol) ?? [];
+    const latestTimestamp = rows.reduce<number | null>((latest, bar) => Math.max(latest ?? 0, bar.timestamp), null);
+    const barCount = rows.length;
+    const enoughBars = barCount >= requiredBars;
+    const fresh = latestTimestamp !== null && latestTimestamp >= input.endTime - freshnessMs;
+    return {
+      symbol,
+      barCount,
+      latestTimestamp,
+      enoughBars,
+      fresh,
+      missingBars: Math.max(0, requiredBars - barCount),
+      staleByMs: latestTimestamp === null ? null : Math.max(0, input.endTime - freshnessMs - latestTimestamp),
+    };
+  });
+  return { ready: symbols.every((item) => item.enoughBars && item.fresh), requiredBars, freshnessMs, endTime: input.endTime, symbols };
 }
 
 /**

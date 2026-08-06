@@ -19,6 +19,7 @@ export interface RunTask {
   datasetVersion?: string | null;
   strategyVersion?: string | null;
   cacheKey?: string | null;
+  stage?: string | null;
   error?: string | null;
   result?: unknown;
 }
@@ -32,6 +33,7 @@ interface TaskRow {
   dataset_version: string | null;
   strategy_version: string | null;
   cache_key: string | null;
+  stage: string | null;
   error: string | null;
   result_json: string | null;
 }
@@ -51,6 +53,7 @@ function toTask(row: TaskRow): RunTask {
     datasetVersion: row.dataset_version,
     strategyVersion: row.strategy_version,
     cacheKey: row.cache_key,
+    stage: row.stage,
     error: row.error,
     result,
   };
@@ -71,14 +74,14 @@ export class ResearchRunTaskRepository {
     return id;
   }
 
-  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string }): void {
+  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string; stage?: string }): void {
     const current = this.getById(id);
     if (!current) return;
     const status = patch.status ?? current.status;
     const progress = patch.progress ?? current.progress;
     this.database.db.prepare(`
-      UPDATE research_runs SET status = ?, progress = ?, result_json = ?, error = ? WHERE id = ?
-    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.error ?? null, id);
+      UPDATE research_runs SET status = ?, progress = ?, result_json = ?, stage = ?, error = ? WHERE id = ? AND status = 'running'
+    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.stage ?? current.stage ?? 'running', patch.error ?? null, id);
   }
 
   getById(id: string): RunTask | null {
@@ -90,6 +93,11 @@ export class ResearchRunTaskRepository {
   findByCacheKey(cacheKey: string, status: RunStatus = 'completed'): RunTask | null {
     const row = this.database.db.prepare('SELECT * FROM research_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, status) as TaskRow | undefined;
     return row ? toTask(row) : null;
+  }
+
+  cancel(id: string): boolean {
+    const result = this.database.db.prepare("UPDATE research_runs SET status = 'cancelled', stage = 'cancelled', error = 'cancelled by user' WHERE id = ? AND status = 'running'").run(id);
+    return Number(result.changes) > 0;
   }
 }
 
@@ -105,14 +113,14 @@ export class BacktestRunTaskRepository {
     return id;
   }
 
-  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string }): void {
+  updateStatus(id: string, patch: { status?: RunStatus; progress?: number; result?: unknown; error?: string; stage?: string }): void {
     const current = this.getById(id);
     if (!current) return;
     const status = patch.status ?? current.status;
     const progress = patch.progress ?? current.progress;
     this.database.db.prepare(`
-      UPDATE backtest_runs SET status = ?, progress = ?, result_json = ?, error = ? WHERE id = ?
-    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.error ?? null, id);
+      UPDATE backtest_runs SET status = ?, progress = ?, result_json = ?, stage = ?, error = ? WHERE id = ? AND status = 'running'
+    `).run(status, progress, patch.result !== undefined ? JSON.stringify(patch.result) : current.result !== undefined ? JSON.stringify(current.result) : '', patch.stage ?? current.stage ?? 'running', patch.error ?? null, id);
   }
 
   getById(id: string): RunTask | null {
@@ -123,5 +131,10 @@ export class BacktestRunTaskRepository {
   findByCacheKey(cacheKey: string): RunTask | null {
     const row = this.database.db.prepare('SELECT * FROM backtest_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, 'completed') as TaskRow | undefined;
     return row ? toTask(row) : null;
+  }
+
+  cancel(id: string): boolean {
+    const result = this.database.db.prepare("UPDATE backtest_runs SET status = 'cancelled', stage = 'cancelled', error = 'cancelled by user' WHERE id = ? AND status = 'running'").run(id);
+    return Number(result.changes) > 0;
   }
 }

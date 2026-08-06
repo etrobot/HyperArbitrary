@@ -138,11 +138,11 @@ r_residual_i = r_i - beta_i,BTC * r_BTC
 
 ```text
 sigma_spread = 配对残差价差在回看窗内的每 bar 标准差
-takeProfit = k_tp * sigma_spread * sqrt(maxHoldBars)     默认 k_tp = 1.5
-stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)     默认 k_sl = 1.0
+takeProfit = k_tp * sigma_spread * sqrt(maxHoldBars)     默认 k_tp = 2.0
+stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)     默认 k_sl = 2.5
 ```
 
-上下限用固定百分比兜底（默认止盈不超过 5%、止损不低于 0.5%）。止盈止损的计价口径是**该配对两腿合计盈亏 / 该配对占用名义价值**，已扣除手续费与已结算 funding。
+止盈止损的计价口径是**该配对两腿合计盈亏 / 该配对占用名义价值**，已扣除手续费与已结算 funding；组合回测、寻优和 Paper Trading 在建仓时使用同一 sigma 标定规则。组合回测的账户权益定义为自由现金 + 已占用保证金 + 未实现盈亏（含 funding）；排队但尚未成交的订单保证金也会暂时计入权益，避免现金预留造成权益断崖。
 
 ### 7.4 成本模型
 

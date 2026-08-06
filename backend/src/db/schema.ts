@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -104,6 +104,7 @@ export const SCHEMA_SQL = `
     dataset_version TEXT,
     strategy_version TEXT,
     cache_key TEXT,
+    stage TEXT NOT NULL DEFAULT 'queued',
     error TEXT,
     config_json TEXT NOT NULL,
     result_json TEXT NOT NULL
@@ -118,6 +119,7 @@ export const SCHEMA_SQL = `
     dataset_version TEXT,
     strategy_version TEXT,
     cache_key TEXT,
+    stage TEXT NOT NULL DEFAULT 'queued',
     error TEXT,
     config_json TEXT NOT NULL,
     result_json TEXT NOT NULL
@@ -253,6 +255,7 @@ export const SCHEMA_SQL = `
     dataset_version TEXT,
     data_cutoff INTEGER,
     cache_key TEXT,
+    stage TEXT NOT NULL DEFAULT 'queued',
     config_json TEXT NOT NULL,
     result_json TEXT,
     error TEXT,

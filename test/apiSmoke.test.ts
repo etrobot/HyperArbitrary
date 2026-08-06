@@ -47,5 +47,12 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     // 异步回补任务路由已挂载
     const missingRun = await fetch(`${base}/api/data/backfill/runs/does-not-exist`);
     assert.equal(missingRun.status, 404);
+
+    const legacyBackfill = await fetch(`${base}/api/data/backfill`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(legacyBackfill.status, 404);
   });
 });

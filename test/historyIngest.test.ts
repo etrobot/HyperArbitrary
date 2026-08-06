@@ -85,6 +85,18 @@ test('并发回补一组合约的 candles 与 funding', async () => {
   }
 });
 
+test('读取旧库 funding 时归一到 candle 的 UTC 小时桶', () => {
+  const now = alignedNow();
+  const { database, repository } = setup(now);
+  try {
+    const timestamp = now - HOUR + 37;
+    repository.saveFunding([{ symbol: 'JITTER', timestamp, fundingRate: 0.0001 }]);
+    assert.deepEqual(repository.funding('JITTER', now - 2 * HOUR, now), [{ symbol: 'JITTER', timestamp: now - HOUR, fundingRate: 0.0001 }]);
+  } finally {
+    database.close();
+  }
+});
+
 test('窗口已覆盖时重复执行不再请求（幂等）', async () => {
   const now = alignedNow();
   const { database, repository, client, ingest } = setup(now);
@@ -111,6 +123,28 @@ test('扩展更早窗口只补齐缺口且不重复计数', async () => {
     const summary = await ingest.backfillSymbols(['AAA'], { startTime: endTime - 48 * HOUR, endTime, concurrency: 1, requestGapMs: 0 });
     assert.equal(summary.candlesSaved, 48);
     assert.equal(repository.candles(['AAA'], endTime - 48 * HOUR, endTime).length, 48);
+  } finally {
+    database.close();
+  }
+});
+
+test('最新 1h 数据足够新时，不因市场较晚上市而重复回补历史窗口', async () => {
+  const now = alignedNow();
+  const { database, repository, client, ingest } = setup(now);
+  try {
+    const endTime = now;
+    const startTime = endTime - 210 * 24 * HOUR;
+    repository.saveCandles([{
+      symbol: 'NEW', timestamp: endTime - HOUR, closeTimestamp: endTime,
+      open: 100, high: 101, low: 99, close: 100, volume: 1, estimatedNotionalVolume: 100,
+    }]);
+    repository.saveFunding([{ symbol: 'NEW', timestamp: endTime - HOUR, fundingRate: 0.0001 }]);
+    const summary = await ingest.backfillSymbols(['NEW'], { startTime, endTime, concurrency: 1, requestGapMs: 0, minimumBars: 24, ignorePreListingHistory: true });
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.candlesSaved, 0);
+    assert.equal(summary.fundingSaved, 0);
+    assert.equal(client.candleCalls, 0);
+    assert.equal(client.fundingCalls, 0);
   } finally {
     database.close();
   }

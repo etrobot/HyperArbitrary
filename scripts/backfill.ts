@@ -3,7 +3,7 @@
  *
  * 用法：
  *   npm run backfill                  # 回补整个研究池（默认 210 天 = 180 研究 + 30 预热）
- *   npm run backfill -- BTC ETH       # 仅指定合约（默认 45 天）
+ *   npm run backfill -- BTC ETH       # 仅指定合约（默认 210 天）
  *   npm run backfill -- --days 90     # 整个研究池，90 天
  *   npm run backfill -- BTC ETH 90    # 指定合约，90 天
  *

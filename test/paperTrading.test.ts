@@ -8,6 +8,7 @@ import type {
   PaperTradingConfig,
 } from '../shared/types.js';
 import { evaluateShockSignal, resolveMaxHoldBars } from '../backend/src/backtest/signals/leadLag.js';
+import { buildBacktestContext, getBacktestPairFeatures, trendProfileFromContext } from '../backend/src/backtest/context.js';
 import { DatabaseClient } from '../backend/src/db/client.js';
 import { PaperRepository } from '../backend/src/repositories/paper.js';
 import { MarketHistoryRepository } from '../backend/src/services/klineIngest.js';
@@ -116,13 +117,22 @@ function seedCandles(
   symbol: string,
   basePrice: number,
   barTimestamp: number,
-  options: { bars?: number; shockPct?: number } = {},
+  options: { bars?: number; shockPct?: number; trend?: 'up' | 'down' | 'flat'; volume?: number } = {},
 ): void {
   const bars = options.bars ?? BARS;
   const shockPct = options.shockPct ?? 0;
   const closes: number[] = [];
   for (let index = 0; index < bars; index += 1) {
-    closes.push(basePrice * (1 + (index % 2 === 0 ? 0.001 : -0.001)));
+    const oscillation = index % 2 === 0 ? 0.0005 : -0.0005;
+    const commonMove = options.trend === 'up'
+      ? 0.001 + oscillation
+      : options.trend === 'down'
+        ? -0.001 + oscillation
+        : (options.trend === 'flat' ? oscillation : (index % 2 === 0 ? 0.001 : -0.001));
+    // Keep the follower close to, but not exactly proportional to, the leader
+    // so sigma-based spread thresholds remain finite in the trading fixtures.
+    const followerNoise = symbol === 'ETH' ? ((index % 3) - 1) * 0.0004 : 0;
+    closes.push(basePrice * (1 + commonMove + followerNoise));
   }
   if (shockPct !== 0) closes[bars - 1] = closes[bars - 2]! * (1 + shockPct);
 
@@ -137,8 +147,8 @@ function seedCandles(
       high: Math.max(open, close),
       low: Math.min(open, close),
       close,
-      volume: 1_000,
-      estimatedNotionalVolume: close * 1_000,
+      volume: options.volume ?? 1_000,
+      estimatedNotionalVolume: close * (options.volume ?? 1_000),
     };
   }));
 }
@@ -165,7 +175,7 @@ function setup(options: { config?: Partial<PaperTradingConfig>; relationSign?: 1
     marketData: market,
     research,
   });
-  service.createOrResetAccount({ initialCapital: 100_000, config: options.config });
+  service.createOrResetAccount({ initialCapital: 100_000, config: { costFloorMultiple: 1, ...options.config } });
   return { database, repository, history, market, research, service };
 }
 
@@ -197,6 +207,20 @@ test('冲击触发后按 beta 中性开出双腿仓位，两腿手续费与滑�
     // 目标名义 = 权益 * positionPct，取整后略小
     assert.ok(position.notional > 19_900 && position.notional <= 20_000);
     assert.equal(position.maxHoldBars, resolveMaxHoldBars(1, null));
+    assert.ok(position.takeProfitPct > 0);
+    assert.ok(position.stopLossPct > position.takeProfitPct);
+    const context = buildBacktestContext({
+      series: ['BTC', 'ETH'].map((symbol) => ({
+        symbol,
+        bars: harness.history.candles([symbol], barTimestamp - 100 * HOUR, barTimestamp),
+      })),
+      dataCutoff: barTimestamp,
+    });
+    const features = getBacktestPairFeatures(context, pairResult('BTC', 'ETH'))!;
+    const config = harness.service.account()!.config;
+    const scale = Math.sqrt(position.maxHoldBars);
+    assert.ok(Math.abs(position.takeProfitPct - config.takeProfitSigmaMult * features.sigmaSpread * scale) < 1e-12);
+    assert.ok(Math.abs(position.stopLossPct - config.stopLossSigmaMult * features.sigmaSpread * scale) < 1e-12);
 
     const account = harness.service.account()!;
     const expectedCash = 100_000 - position.margin - position.entryFee;
@@ -204,6 +228,36 @@ test('冲击触发后按 beta 中性开出双腿仓位，两腿手续费与滑�
     assert.ok(Math.abs(account.feesPaid - position.entryFee) < 1e-9);
   } finally {
     harness.database.close();
+  }
+});
+
+test('trendFilter 统一应用于 Paper 建仓：趋势明确时放行、未知趋势时拒绝', async () => {
+  const barTimestamp = alignedNow();
+  const allowed = setup({ config: { trendFilter: 'trend_aligned', lookbackBars: 720 } });
+  const rejected = setup({ config: { trendFilter: 'trend_aligned', lookbackBars: 720 } });
+  try {
+    for (const harness of [allowed, rejected]) {
+      seedCandles(harness.history, 'BTC', 100, barTimestamp, { bars: 800, shockPct: harness === allowed ? 0.03 : -0.03, trend: harness === allowed ? 'up' : 'down' });
+      seedCandles(harness.history, 'ETH', 50, barTimestamp, { bars: 800, shockPct: harness === allowed ? 0.03 : -0.03, trend: harness === allowed ? 'up' : 'down' });
+    }
+    const opened = await allowed.service.evaluate({ now: barTimestamp });
+    const allowedContext = buildBacktestContext({
+      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: allowed.history.candles([symbol], barTimestamp - 800 * HOUR, barTimestamp) })),
+      dataCutoff: barTimestamp,
+    });
+    const allowedProfile = trendProfileFromContext(allowedContext, 'ETH', allowedContext.timestamps.length - 1);
+    assert.equal(opened.opened.length, 1, JSON.stringify({ skipped: opened.skipped, profile: allowedProfile }));
+    const skipped = await rejected.service.evaluate({ now: barTimestamp });
+    const rejectedContext = buildBacktestContext({
+      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: rejected.history.candles([symbol], barTimestamp - 800 * HOUR, barTimestamp) })),
+      dataCutoff: barTimestamp,
+    });
+    const rejectedProfile = trendProfileFromContext(rejectedContext, 'ETH', rejectedContext.timestamps.length - 1);
+    assert.equal(skipped.opened.length, 0, JSON.stringify({ skipped: skipped.skipped, profile: rejectedProfile }));
+    assert.ok(skipped.skipped.some((item) => item.reason === 'trend_filter'), JSON.stringify(skipped.skipped));
+  } finally {
+    allowed.database.close();
+    rejected.database.close();
   }
 });
 
@@ -285,6 +339,7 @@ test('funding 按小时逐笔结算，缺数据的小时不推进水位也不回
       - opened.followerLeg.notional * opened.followerLeg.direction * 0.0002;
     assert.ok(Math.abs(settled.fundingAccrued - expected) < 1e-9);
     assert.ok(Math.abs(result.fundingSettled - expected) < 1e-9);
+    assert.equal(result.fundingMissingRate, 0.5);
     assert.equal(settled.fundingSettledThrough, barTimestamp + HOUR);
   } finally {
     harness.database.close();

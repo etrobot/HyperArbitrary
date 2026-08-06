@@ -46,7 +46,10 @@ export function parseFunding(symbol: string, raw: unknown): FundingBar | null {
   const timestamp = number(row.time ?? row.timestamp);
   const fundingRate = number(row.fundingRate ?? row.funding);
   if (timestamp === null || fundingRate === null || timestamp < 0) return null;
-  return { symbol, timestamp, fundingRate };
+  // Hyperliquid fundingHistory timestamps can carry a few milliseconds of
+  // transport/serialization jitter. Funding is an hourly observation and is
+  // joined to the candle clock, so store the UTC hour bucket explicitly.
+  return { symbol, timestamp: Math.floor(timestamp / HOUR_MS) * HOUR_MS, fundingRate };
 }
 
 export class MarketHistoryRepository {
@@ -94,10 +97,31 @@ export class MarketHistoryRepository {
   }
 
   funding(symbol: string, startTime: number, endTime: number): FundingBar[] {
-    return this.database.db.prepare(`
+    const rows = this.database.db.prepare(`
       SELECT symbol, timestamp, funding_rate AS fundingRate
       FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp ASC
     `).all(symbol, startTime, endTime) as unknown as FundingBar[];
+    const normalized = rows.map((row) => ({ ...row, timestamp: Math.floor(row.timestamp / HOUR_MS) * HOUR_MS }));
+    const timestamps = new Set<number>();
+    for (const row of normalized) {
+      if (timestamps.has(row.timestamp)) throw new Error(`funding 存在重复小时桶: ${symbol}@${row.timestamp}`);
+      timestamps.add(row.timestamp);
+    }
+    return normalized;
+}
+
+  countCandles(symbol: string, startTime: number, endTime: number): number {
+    const row = this.database.db.prepare(
+      'SELECT COUNT(*) AS count FROM candles WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+    ).get(symbol, startTime, endTime) as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  countFunding(symbol: string, startTime: number, endTime: number): number {
+    const row = this.database.db.prepare(
+      'SELECT COUNT(*) AS count FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+    ).get(symbol, startTime, endTime) as { count: number } | undefined;
+    return row?.count ?? 0;
   }
 
   latestCandleTimestamp(symbol: string): number | null {
@@ -187,6 +211,10 @@ export interface IngestOptions {
   concurrency?: number;
   /** 两次请求之间的最小间隔（毫秒），默认 150。 */
   requestGapMs?: number;
+  /** 最新数据足够新时，要求窗口内至少有多少行才可跳过；默认要求整个窗口的小时数。 */
+  minimumBars?: number;
+  /** 研究场景下允许较晚上市的 symbol 缺少上市前历史，不重复请求不可存在的数据。 */
+  ignorePreListingHistory?: boolean;
 }
 
 export interface IngestSymbolResult {
@@ -226,21 +254,30 @@ export class HistoryIngestService {
   }
 
   /** 返回 null 表示该起止窗口已覆盖，无需请求；否则返回真正的拉取起点。 */
-  private candleStart(symbol: string, startTime: number, endTime: number): number | null {
+  private candleStart(symbol: string, startTime: number, endTime: number, options: IngestOptions): number | null {
     const latest = this.repository.latestCandleTimestamp(symbol);
     const earliest = this.repository.earliestCandleTimestamp(symbol);
     if (latest === null || earliest === null) return startTime;
-    // 最近两小时内有数据、且已覆盖请求起点，说明无需任何请求。
-    if (latest >= endTime - 2 * HOUR_MS && earliest <= startTime) return null;
+    const availableBars = this.repository.countCandles(symbol, startTime, endTime);
+    const minimumBars = options.minimumBars ?? Math.max(1, Math.ceil((endTime - startTime) / HOUR_MS));
+    const enoughBars = availableBars >= minimumBars;
+    const preListing = options.ignorePreListingHistory === true && earliest > startTime;
+    // 最新已收盘 bar 足够新且根数足够时不重复拉取；研究场景下，上市前不存在的
+    // 历史也不应成为每次研究都重新请求的理由。
+    if (latest >= endTime - 2 * HOUR_MS && (enoughBars || preListing)) return null;
     // 否则从起点拉取到现有最新 bar，向前补齐缺口。
     return Math.min(startTime, latest);
   }
 
-  private fundingStart(symbol: string, startTime: number, endTime: number): number | null {
+  private fundingStart(symbol: string, startTime: number, endTime: number, options: IngestOptions): number | null {
     const latest = this.repository.latestFundingTimestamp(symbol);
     const earliest = this.repository.earliestFundingTimestamp(symbol);
     if (latest === null || earliest === null) return startTime;
-    if (latest >= endTime - 2 * HOUR_MS && earliest <= startTime) return null;
+    const availableBars = this.repository.countFunding(symbol, startTime, endTime);
+    const minimumBars = options.minimumBars ?? Math.max(1, Math.ceil((endTime - startTime) / HOUR_MS));
+    const enoughBars = availableBars >= minimumBars;
+    const preListing = options.ignorePreListingHistory === true && earliest > startTime;
+    if (latest >= endTime - 2 * HOUR_MS && (enoughBars || preListing)) return null;
     return Math.min(startTime, latest);
   }
 
@@ -262,12 +299,12 @@ export class HistoryIngestService {
         const result: IngestSymbolResult = { symbol, candles: 0, funding: 0 };
         results[index] = result;
         try {
-          const candleStart = this.candleStart(symbol, options.startTime, endTime);
+          const candleStart = this.candleStart(symbol, options.startTime, endTime, options);
           if (candleStart !== null) {
             result.candles = await this.withRetry(() =>
               backfillCandles(this.client, this.repository, symbol, candleStart, endTime));
           }
-          const fundingStart = this.fundingStart(symbol, options.startTime, endTime);
+          const fundingStart = this.fundingStart(symbol, options.startTime, endTime, options);
           if (fundingStart !== null) {
             result.funding = await this.withRetry(() =>
               backfillFunding(this.client, this.repository, symbol, fundingStart, endTime));

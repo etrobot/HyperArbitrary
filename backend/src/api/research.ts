@@ -1,23 +1,30 @@
 import { Router } from 'express';
 import type { PairResearchResult, PortfolioBacktestConfig, ResearchConfig } from '../../../shared/types.js';
-import { DEFAULT_RESEARCH_CONFIG, runResearch, runRollingResearch, type RollingResearchOptions } from '../research/engine.js';
+import { DEFAULT_RESEARCH_CONFIG, rollingContextBars, type RollingResearchOptions } from '../research/engine.js';
 import { HOUR, type HistoryIngestService, type MarketHistoryRepository } from '../services/klineIngest.js';
-import { runBacktest } from '../backtest/engine.js';
-import { runPortfolioBacktest, type BacktestSeries } from '../backtest/portfolioEngine.js';
-import { computeCoverage } from '../services/dataCoverage.js';
+import type { BacktestSeries } from '../backtest/portfolioEngine.js';
+import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
 import { ResearchRunTaskRepository, BacktestRunTaskRepository } from '../repositories/runs.js';
 import type { MarketDataService } from '../services/marketData.js';
+import { MIN_VALIDATION_BARS, PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { runInWorker } from '../services/workerRunner.js';
+import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
+import { structuredLog } from '../util/structuredLog.js';
+
+const FEATURE_ENGINE_VERSION = 'market-frame-polars-v1';
 
 function bodyObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
 }
 
-function buildSeries(symbols: string[], barsBySymbol: Map<string, Awaited<ReturnType<MarketHistoryRepository['candles']>>>, fundingBySymbol: Map<string, Awaited<ReturnType<MarketHistoryRepository['funding']>>>): BacktestSeries[] {
-  return symbols.map((symbol) => ({
-    symbol,
-    bars: barsBySymbol.get(symbol) ?? [],
-    funding: fundingBySymbol.get(symbol) ?? [],
-  })).filter((item) => item.bars.length > 0);
+function groupCandles(bars: Awaited<ReturnType<MarketHistoryRepository['candles']>>): Map<string, typeof bars> {
+  const result = new Map<string, typeof bars>();
+  for (const bar of bars) {
+    const bucket = result.get(bar.symbol);
+    if (bucket) bucket.push(bar);
+    else result.set(bar.symbol, [bar]);
+  }
+  return result;
 }
 
 function resolveSymbols(body: Record<string, unknown>, marketData?: MarketDataService): Promise<{ symbols: string[]; requested: string[]; endTime: number }> {
@@ -37,28 +44,9 @@ function resolveSymbols(body: Record<string, unknown>, marketData?: MarketDataSe
 
 export function createResearchRouter(history: MarketHistoryRepository, ingest: HistoryIngestService, marketData?: MarketDataService, researchRepo?: ResearchRunTaskRepository): Router {
   const router = Router();
+  const activeControllers = new Map<string, AbortController>();
 
-  // ---- 兼容期同步接口（前端长任务应迁移到 /runs）----
-  router.post('/', async (request, response, next) => {
-    try {
-      const body = bodyObject(request.body);
-      const { symbols, endTime } = await resolveSymbols(body, marketData);
-      if (symbols.length < 2) return response.status(400).json({ detail: '研究范围限定为成交额 Top 50，至少需要两个有效合约' });
-      const config = { ...DEFAULT_RESEARCH_CONFIG, ...(body.config as Partial<ResearchConfig> | undefined) };
-      const startTime = typeof body.startTime === 'number'
-        ? body.startTime
-        : endTime - (config.lookbackBars + config.maxLagBars + 24) * HOUR;
-      await ingest.backfillSymbols(symbols, { startTime, endTime });
-      const bars = history.candles(symbols, startTime, endTime);
-      const series = symbols.map((symbol) => ({ symbol, bars: bars.filter((bar) => bar.symbol === symbol) })).filter((item) => item.bars.length > 0);
-      if (series.length < 2) return response.status(422).json({ detail: '数据库中没有足够的 K 线，请先运行 backfill' });
-      return response.json(runResearch({ series, config }));
-    } catch (error) {
-      return next(error);
-    }
-  });
-
-  // ---- 长任务研究运行 ----
+  // Research is task-only: CPU work runs in a worker and results are persisted.
   router.post('/runs', async (request, response, next) => {
     try {
       const body = bodyObject(request.body);
@@ -68,34 +56,79 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       const options = (body.options ?? {}) as RollingResearchOptions;
       const days = body.days && typeof body.days === 'number' && body.days > 0 ? body.days : 210;
       const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - days * 24 * HOUR;
-      await ingest.backfillSymbols(symbols, { startTime, endTime });
+      // The worker performs rolling research. Readiness must cover the
+      // complete requested rolling context, otherwise a symbol can pass the
+      // check but disappear from the earliest fold.
+      const requiredBars = Math.max(rollingContextBars(config, options) + config.maxLagBars, config.minOverlapBars + config.maxLagBars + MIN_VALIDATION_BARS);
+      if (body.backfill !== false) {
+        await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, ignorePreListingHistory: true });
+      }
       const bars = history.candles(symbols, startTime, endTime);
-      const series = symbols.map((symbol) => ({ symbol, bars: bars.filter((bar) => bar.symbol === symbol) })).filter((item) => item.bars.length > 0);
-      if (series.length < 2) return response.status(422).json({ detail: '数据库中没有足够的 K 线，请先运行 backfill' });
+      const readiness = inspectCandleReadiness({ bars, symbols, requiredBars, endTime });
+      const readySymbols = readiness.symbols.filter((item) => item.enoughBars && item.fresh).map((item) => item.symbol);
+      const grouped = groupCandles(bars);
+      const series = readySymbols.map((symbol) => ({ symbol, bars: grouped.get(symbol) ?? [] }));
+      if (series.length < 2) return response.status(422).json({ detail: '回补后仍没有至少两个满足 bar 数量和新鲜度的研究标的', readiness });
 
       const serializableSeries = series.map((s) => ({ symbol: s.symbol, bars: s.bars.map((b) => b.timestamp) }));
-      const cacheKey = JSON.stringify({ symbols, config, options, days });
-      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols, requestedStart: startTime, requestedEnd: endTime });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: readySymbols, requestedStart: startTime, requestedEnd: endTime });
       if (!researchRepo) return response.status(501).json({ detail: '研究任务仓库未装配' });
+      const strategyVersion = options.strategyVersion ?? RESEARCH_STRATEGY_VERSION;
+      const cacheKey = JSON.stringify({
+        operation: 'rollingResearch',
+        symbols: [...readySymbols].sort(),
+        config,
+        options,
+        datasetVersion: coverage.datasetVersion,
+        dataCutoff: endTime,
+        strategyVersion,
+        featureEngineVersion: FEATURE_ENGINE_VERSION,
+        trendConfigVersion: TREND_CONFIG_VERSION,
+      });
+      const cached = coverage.datasetVersion ? researchRepo.findByCacheKey(cacheKey) : null;
+      if (cached?.result) {
+        structuredLog({ level: 'info', module: 'researchApi', stage: 'cache_hit', operation: 'rollingResearch', runId: cached.id, datasetVersion: cached.datasetVersion, dataCutoff: cached.dataCutoff, strategyVersion, cacheHit: true });
+        return response.status(200).json({ id: cached.id, cacheHit: true, datasetVersion: cached.datasetVersion, dataCutoff: cached.dataCutoff, result: cached.result });
+      }
       const runId = researchRepo.create({
-        config: { symbols, config, options, series: serializableSeries },
+        config: { symbols: readySymbols, config, options, series: serializableSeries, readiness },
         cacheKey,
-        strategyVersion: options.strategyVersion ?? 'lead-lag-rolling-v1',
+        strategyVersion,
         datasetVersion: coverage.datasetVersion,
         dataCutoff: endTime,
       });
-      try {
-        const result = runRollingResearch({ series, config, options: { ...options, datasetVersion: coverage.datasetVersion, dataCutoff: endTime } });
-        if (researchRepo) researchRepo.updateStatus(runId, { status: 'completed', progress: 1, result });
-        return response.status(201).json({ id: runId, datasetVersion: coverage.datasetVersion, dataCutoff: endTime, result });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (researchRepo) researchRepo.updateStatus(runId, { status: 'failed', error: message, progress: 0 });
-        throw error;
-      }
+      structuredLog({ level: 'info', module: 'researchApi', stage: 'run_created', operation: 'rollingResearch', runId, datasetVersion: coverage.datasetVersion, dataCutoff: endTime, strategyVersion });
+      const controller = new AbortController();
+      activeControllers.set(runId, controller);
+      researchRepo.updateStatus(runId, { stage: 'worker' });
+      void runInWorker('researchWorker', { series, config, options: { ...options, strategyVersion, datasetVersion: coverage.datasetVersion, dataCutoff: endTime } }, {
+        signal: controller.signal,
+        onProgress: (progress) => researchRepo.updateStatus(runId, { progress }),
+      })
+        .then((result) => {
+          structuredLog({ level: 'info', module: 'researchApi', stage: 'run_completed', operation: 'rollingResearch', runId, datasetVersion: coverage.datasetVersion, dataCutoff: endTime, strategyVersion });
+          researchRepo.updateStatus(runId, { status: 'completed', progress: 1, stage: 'completed', result });
+        })
+        .catch((error: unknown) => {
+          const cancelled = controller.signal.aborted;
+          structuredLog({ level: cancelled ? 'warn' : 'error', module: 'researchApi', stage: cancelled ? 'run_cancelled' : 'run_failed', operation: 'rollingResearch', runId, error: error instanceof Error ? error.message : String(error) });
+          researchRepo.updateStatus(runId, { status: cancelled ? 'cancelled' : 'failed', stage: cancelled ? 'cancelled' : 'worker', error: cancelled ? 'cancelled by user' : error instanceof Error ? error.message : String(error) });
+        })
+        .finally(() => activeControllers.delete(runId));
+      return response.status(202).json({ id: runId, status: 'running', datasetVersion: coverage.datasetVersion, dataCutoff: endTime, readiness });
     } catch (error) {
       return next(error);
     }
+  });
+
+  router.post('/runs/:id/cancel', async (request, response, next) => {
+    try {
+      const id = request.params.id ?? '';
+      const controller = activeControllers.get(id);
+      if (controller) controller.abort();
+      if (!researchRepo || !researchRepo.cancel(id)) return response.status(404).json({ detail: '研究运行不存在或已结束' });
+      return response.json({ id, status: 'cancelled' });
+    } catch (error) { return next(error); }
   });
 
   router.get('/runs/:id', async (request, response, next) => {
@@ -128,35 +161,9 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
 
 export function createBacktestRouter(history: MarketHistoryRepository, ingest: HistoryIngestService, backtestRepo?: BacktestRunTaskRepository): Router {
   const router = Router();
+  const activeControllers = new Map<string, AbortController>();
 
-  // 保留同步单配对回测（兼容）
-  router.post('/', async (request, response, next) => {
-    try {
-      const body = bodyObject(request.body);
-      const pair = body.pair as PairResearchResult | undefined;
-      if (!pair?.leader || !pair.follower || !pair.pairId || !Number.isInteger(pair.lagBars)) {
-        return response.status(400).json({ detail: 'pair 必须来自研究结果' });
-      }
-      const endTime = typeof body.endTime === 'number' ? body.endTime : Date.now();
-      const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - 90 * 24 * 60 * 60 * 1000;
-      await ingest.backfillSymbols([pair.leader, pair.follower], { startTime, endTime });
-      const leaderBars = history.candles([pair.leader], startTime, endTime);
-      const followerBars = history.candles([pair.follower], startTime, endTime);
-      if (leaderBars.length < 20 || followerBars.length < 20) return response.status(422).json({ detail: '数据库中没有足够的配对 K 线，请先运行 backfill' });
-      const leaderFunding = history.funding(pair.leader, startTime, endTime);
-      const followerFunding = history.funding(pair.follower, startTime, endTime);
-      return response.json(runBacktest({
-        pair,
-        leader: { symbol: pair.leader, bars: leaderBars, funding: leaderFunding },
-        follower: { symbol: pair.follower, bars: followerBars, funding: followerFunding },
-        config: body.config as Parameters<typeof runBacktest>[0]['config'],
-      }));
-    } catch (error) {
-      return next(error);
-    }
-  });
-
-  // 组合回测运行（多配对共享资金）
+  // All UI backtests use the portfolio state machine, including one pair.
   router.post('/runs', async (request, response, next) => {
     try {
       const body = bodyObject(request.body);
@@ -167,38 +174,64 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
       const symbolList = [...symbols];
       const endTime = typeof body.endTime === 'number' ? body.endTime : Date.now();
       const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
-      if (body.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime });
+      const requiredBars = 60;
+      if (body.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
       const bars = history.candles(symbolList, startTime, endTime);
-      const barsBySymbol = new Map<string, typeof bars>();
-      for (const bar of bars) {
-        const list = barsBySymbol.get(bar.symbol) ?? [];
-        list.push(bar);
-        barsBySymbol.set(bar.symbol, list);
-      }
+      const readiness = inspectCandleReadiness({ bars, symbols: symbolList, requiredBars, endTime });
+      if (!readiness.ready) return response.status(422).json({ detail: '回补后行情仍不满足回测 bar 数量或新鲜度要求', readiness });
+      const barsBySymbol = groupCandles(bars);
       const series: BacktestSeries[] = symbolList.map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [], funding: history.funding(symbol, startTime, endTime) }));
       const config = (body.config ?? {}) as Partial<PortfolioBacktestConfig>;
-      const cacheKey = JSON.stringify({ pairs: pairs.map((p) => p.pairId), config, startTime, endTime });
       const format = (config as unknown as Record<string, unknown>);
       if (!backtestRepo) return response.status(501).json({ detail: '回测任务仓库未装配' });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
+      const strategyVersion = (format.strategyVersion as string | undefined) ?? PORTFOLIO_STRATEGY_VERSION;
+      const datasetVersion = coverage.datasetVersion ?? (format.datasetVersion as string | null) ?? null;
+      const cacheKey = JSON.stringify({ operation: 'portfolioBacktest', pairs: pairs.map((p) => p.pairId).sort(), config, startTime, endTime, datasetVersion, dataCutoff: endTime, strategyVersion, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
+      const cached = datasetVersion ? backtestRepo.findByCacheKey(cacheKey) : null;
+      if (cached?.result) {
+        structuredLog({ level: 'info', module: 'backtestApi', stage: 'cache_hit', operation: 'portfolioBacktest', runId: cached.id, datasetVersion, dataCutoff: endTime, strategyVersion, cacheHit: true });
+        return response.status(200).json({ id: cached.id, cacheHit: true, result: cached.result });
+      }
       const runId = backtestRepo.create({
         config: { pairs: pairs.map((p) => p.pairId), config },
         cacheKey,
-        strategyVersion: (format.strategyVersion as string | undefined) ?? 'lead-lag-portfolio-v1',
-        datasetVersion: (format.datasetVersion as string | null) ?? null,
+        strategyVersion,
+        datasetVersion,
         dataCutoff: endTime,
       });
-      try {
-        const result = runPortfolioBacktest({ pairs, series, config, datasetVersion: (format.datasetVersion as string | null) ?? null, dataCutoff: endTime });
-        if (backtestRepo) backtestRepo.updateStatus(runId, { status: 'completed', progress: 1, result });
-        return response.status(201).json({ id: runId, result });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (backtestRepo) backtestRepo.updateStatus(runId, { status: 'failed', error: message, progress: 0 });
-        throw error;
-      }
+      structuredLog({ level: 'info', module: 'backtestApi', stage: 'run_created', operation: 'portfolioBacktest', runId, datasetVersion, dataCutoff: endTime, strategyVersion });
+      const controller = new AbortController();
+      activeControllers.set(runId, controller);
+      backtestRepo.updateStatus(runId, { stage: 'worker' });
+      void runInWorker('backtestWorker', { pairs, series, config, datasetVersion, dataCutoff: endTime, strategyVersion }, {
+        signal: controller.signal,
+        onProgress: (progress) => backtestRepo.updateStatus(runId, { progress }),
+      })
+        .then((result) => {
+          structuredLog({ level: 'info', module: 'backtestApi', stage: 'run_completed', operation: 'portfolioBacktest', runId, datasetVersion, dataCutoff: endTime, strategyVersion });
+          backtestRepo.updateStatus(runId, { status: 'completed', progress: 1, stage: 'completed', result });
+        })
+        .catch((error: unknown) => {
+          const cancelled = controller.signal.aborted;
+          structuredLog({ level: cancelled ? 'warn' : 'error', module: 'backtestApi', stage: cancelled ? 'run_cancelled' : 'run_failed', operation: 'portfolioBacktest', runId, error: error instanceof Error ? error.message : String(error) });
+          backtestRepo.updateStatus(runId, { status: cancelled ? 'cancelled' : 'failed', stage: cancelled ? 'cancelled' : 'worker', error: cancelled ? 'cancelled by user' : error instanceof Error ? error.message : String(error) });
+        })
+        .finally(() => activeControllers.delete(runId));
+      return response.status(202).json({ id: runId, status: 'running' });
     } catch (error) {
       return next(error);
     }
+  });
+
+  router.post('/runs/:id/cancel', async (request, response, next) => {
+    try {
+      const id = request.params.id ?? '';
+      const controller = activeControllers.get(id);
+      if (controller) controller.abort();
+      if (!backtestRepo || !backtestRepo.cancel(id)) return response.status(404).json({ detail: '回测运行不存在或已结束' });
+      return response.json({ id, status: 'cancelled' });
+    } catch (error) { return next(error); }
   });
 
   router.get('/runs/:id', async (request, response, next) => {

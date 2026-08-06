@@ -17,20 +17,25 @@ import type {
   ShockSignalInput,
 } from './types.js';
 
-function at(values: number[], index: number): number {
+function at(values: ArrayLike<number>, index: number): number {
   const value = values[index];
   if (value === undefined) throw new Error(`信号序列缺少下标 ${index}`);
   return value;
 }
 
-function average(values: number[]): number {
-  return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+function average(values: ArrayLike<number>): number {
+  if (!values.length) return 0;
+  let total = 0;
+  for (let i = 0; i < values.length; i += 1) total += values[i]!;
+  return total / values.length;
 }
 
-function standardDeviation(values: number[]): number {
+function standardDeviation(values: ArrayLike<number>): number {
   if (values.length < 2) return 0;
   const m = average(values);
-  return Math.sqrt(average(values.map((value) => (value - m) ** 2)));
+  let total = 0;
+  for (let i = 0; i < values.length; i += 1) total += (values[i]! - m) ** 2;
+  return Math.sqrt(total / values.length);
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -61,13 +66,19 @@ export function evaluateShockSignal(input: ShockSignalInput): ShockSignal {
   const idle: ShockSignal = { triggered: false, z: null, volatility: null, ...directions };
 
   if (input.index < 1 || input.index >= input.leaderReturns.length) return idle;
-  const lookback = input.leaderReturns.slice(
-    Math.max(0, input.index - lookbackBars),
-    input.index,
-  );
-  if (lookback.length < minSamples) return idle;
-
-  const volatility = standardDeviation(lookback);
+  const lookbackLength = Math.min(lookbackBars, input.index);
+  if (lookbackLength < minSamples) return idle;
+  let volatility = input.precomputedVolatility;
+  if (volatility === undefined) {
+    let sum = 0; let sumSquares = 0;
+    const start = input.index - lookbackLength;
+    for (let i = start; i < input.index; i += 1) {
+      const value = at(input.leaderReturns, i);
+      sum += value; sumSquares += value * value;
+    }
+    const mean = sum / lookbackLength;
+    volatility = Math.sqrt(Math.max(0, sumSquares / lookbackLength - mean * mean));
+  }
   if (!(volatility > 0)) return idle;
 
   const z = at(input.leaderReturns, input.index) / volatility;
@@ -112,15 +123,15 @@ export function resolveMaxHoldBars(lagBars: number, override?: number | null): n
  * 两腿配比用的 beta：follower 对 leader 的 OLS 斜率取绝对值。
  * 下界 0.1 防止近似零斜率把 leader 腿的名义放大到整笔仓位。
  */
-export function pairBeta(followerReturns: number[], leaderReturns: number[]): number {
+export function pairBeta(followerReturns: ArrayLike<number>, leaderReturns: ArrayLike<number>): number {
   const xm = average(leaderReturns);
   const ym = average(followerReturns);
-  const denominator = leaderReturns.reduce((sum, value) => sum + (value - xm) ** 2, 0);
+  let denominator = 0;
+  for (let i = 0; i < leaderReturns.length; i += 1) denominator += (leaderReturns[i]! - xm) ** 2;
   if (denominator <= 1e-12) return 1;
-  const slope = leaderReturns.reduce(
-    (sum, value, index) => sum + (value - xm) * (at(followerReturns, index) - ym),
-    0,
-  ) / denominator;
+  let numerator = 0;
+  for (let i = 0; i < leaderReturns.length; i += 1) numerator += (leaderReturns[i]! - xm) * (at(followerReturns, i) - ym);
+  const slope = numerator / denominator;
   return Math.max(0.1, Math.abs(slope));
 }
 

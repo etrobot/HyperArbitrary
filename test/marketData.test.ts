@@ -56,7 +56,7 @@ test('解析 candleSnapshot 并派生估算名义成交额', () => {
 });
 
 test('解析 fundingHistory 的 time/fundingRate 字段', () => {
-  assert.deepEqual(parseFunding('ETH', { time: '123', fundingRate: '0.0001' }), { symbol: 'ETH', timestamp: 123, fundingRate: 0.0001 });
+  assert.deepEqual(parseFunding('ETH', { time: String(3_600_123), fundingRate: '0.0001' }), { symbol: 'ETH', timestamp: 3_600_000, fundingRate: 0.0001 });
 });
 
 test('impactSpreadBps 用 impactPxs 与中价计算价差', () => {

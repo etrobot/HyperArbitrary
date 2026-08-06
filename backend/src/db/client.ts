@@ -12,7 +12,7 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
  * - 1 -> 2：历史 / 研究表
  * - 2 -> 3：模拟交易账本（paper_*）
  */
-const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4]);
+const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5]);
 
 export class DatabaseClient {
   readonly db: DatabaseSync;
@@ -45,6 +45,7 @@ export class DatabaseClient {
     if (current === SCHEMA_VERSION) return;
 
     if (current < 4) this.migrateTo4();
+    if (current < 6) this.migrateTo6();
 
     let version = current;
     while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
@@ -83,6 +84,15 @@ export class DatabaseClient {
       ['backtest_runs', 'error', 'TEXT'],
     ];
     for (const [table, name, def] of cols) add(table, name, def);
+  }
+
+  /** v5 -> v6：任务失败时保留可查询的执行阶段。 */
+  private migrateTo6(): void {
+    const columns = (table: string): Set<string> =>
+      new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+    for (const table of ['research_runs', 'backtest_runs', 'optimization_runs']) {
+      if (!columns(table).has('stage')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'`);
+    }
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

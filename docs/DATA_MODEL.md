@@ -132,6 +132,12 @@ market_snapshots / asset_context_snapshots
 - 回补必须**从当前时间向历史方向翻页**，每页以上一页最早的 `t` 作为新的 `endTime`。
 - 最后一根 bar 可能未收盘（`T > now`），回测前必须按 `close_time` 剔除，否则引入未来数据。
 
+增量回补按数据类型分别判断：如果某 symbol 的最新 bar/funding 接近请求终点（允许约 2 小时尾部延迟），则该类型跳过网络请求，即使它是较晚上市市场、请求起点之前没有历史；否则从已有最新边界或请求起点开始向历史方向分页，写入使用 upsert。该判断只保证当前数据新鲜，不等同于完整网格校验；中间缺口由 `GET /api/data/coverage` 发现，不能仅凭 `MIN/MAX(timestamp)` 判定数据完整。
+
+数据页启动回补前先刷新一次 `market_rankings`，并把这一时刻的 Top 50 symbol 列表固定到异步任务中。回补过程不会持续刷新 ranking，因为实时市场快照与历史 candles/funding 回补是两个独立数据流。
+
+Hyperliquid Info API 的限额按返回数据量计权重，回补客户端使用全局 1200 权重/分钟令牌桶，并对 `429` 按 `Retry-After` 退避重试。长窗口回补因此可能持续较长时间，任务应通过状态接口观察进度，而不是提高并发绕过限额。
+
 ### `funding_history`
 
 来自 `fundingHistory` 端点（`{type, coin, startTime, endTime}`）。
@@ -145,7 +151,7 @@ market_snapshots / asset_context_snapshots
 
 主键为 `(symbol, time)`。
 
-**历史 funding 是可重建的。** 该端点返回逐小时的历史 `fundingRate`，不需要用当前值回填，也不需要因缺失而关闭 funding 评分项。Hyperliquid 按**小时**结算资金费，不是 8 小时，回测的 funding 成本必须按持仓覆盖的每个小时逐笔累加。
+**历史 funding 是可重建的。** 该端点返回逐小时的历史 `fundingRate`，不需要用当前值回填，也不需要因缺失而关闭 funding 评分项。原始 `time` 可能带有毫秒级传输抖动，写入和读取时统一归一到 UTC 小时桶，再与 candle 时间轴对齐。Hyperliquid 按**小时**结算资金费，不是 8 小时，回测的 funding 成本必须按持仓覆盖的每个小时逐笔累加。
 
 ### `pair_runs` 与 `pair_rankings`
 
@@ -180,11 +186,11 @@ market_snapshots / asset_context_snapshots
 
 ### 模拟交易表
 
-`SCHEMA_VERSION = 3`，所有表均带有外键级联与唯一约束，只由 paper trading 服务写入，回测不碰这几张表。
+`SCHEMA_VERSION = 6`，所有表均带有外键级联与唯一约束，只由 paper trading 服务写入，回测不碰这几张表。v4 为研究/回测任务补齐状态、进度和版本字段，v6 为研究、回测和寻优任务补齐可查询的执行阶段；旧的 v5 本地库会在启动时就地补齐 `stage` 列。
 
 | 表 | 主键 / 唯一 | 核心字段 | 作用 |
 | --- | --- | --- | --- |
-| `paper_accounts` | `id` PK | `status`, `initial_capital`, `cash`, `realized_pnl`, `fees_paid`, `funding_paid`, `slippage_paid`, `config_json` | 账户余额、累积手续费/funding/滑点、杠杆与风控配置 |
+| `paper_accounts` | `id` PK | `status`, `initial_capital`, `cash`, `realized_pnl`, `fees_paid`, `funding_paid`, `slippage_paid`, `config_json` | 账户余额、累积手续费/funding/滑点、杠杆、sigma TP/SL 倍数与 trendFilter 配置 |
 | `paper_positions` | `id` PK, `(account_id, pair_key)` UNIQUE | `leader`, `follower`, `side`, `leader_size`, `follower_size`, `leader_entry_px`, `follower_entry_px`, `notional`, `margin`, `funding_accrued`, `funding_settled_through`, `take_profit_pct`, `stop_loss_pct`, `max_hold_bars` | 配对两腿仓位（单行两腿）、均价、名义价值、保证金与已计提 funding |
 | `paper_orders` | `id` PK, `(account_id, bar_timestamp, pair_key)` UNIQUE | `intent`, `side`, `status`, `skip_reason`, `signal_z`, `requested_notional` | 模拟订单及跳过原因（保证同一 bar 同一配对只产生一笔订单） |
 | `paper_trades` | `id` PK | `order_id`, `position_id`, `action`, `side`, `exit_reason`, `leader_px`, `follower_px`, `notional`, `fees`, `slippage`, `funding`, `pnl`, `return_pct` | 实际模拟成交归因明细 |
@@ -201,6 +207,8 @@ market_snapshots / asset_context_snapshots
 - `config_key`
 
 `config_key` 使用稳定排序后的 JSON 生成，用于结果缓存和重复运行去重。
+
+Paper Trading 的建仓阈值使用 `takeProfitSigmaMult`、`stopLossSigmaMult`、`costFloorMultiple` 和 `trendFilter`，与组合回测共享 beta、sigmaSpread、lag 和趋势特征。旧的固定百分比 TP/SL 账户配置不做兼容；升级后应重置 Paper 账户，历史数据需要时重新采集。
 
 ## 4. 数据边界
 

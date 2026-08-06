@@ -48,25 +48,6 @@ export function createDataRouter(
     }
   });
 
-  // 同步回补（兼容旧调用；建议使用异步 /backfill/runs）
-  router.post('/backfill', async (request, response, next) => {
-    try {
-      const body = request.body as { symbols?: string[]; days?: number; endTime?: number } | undefined;
-      const days = body?.days && Number.isFinite(body.days) && body.days > 0 ? Math.trunc(body.days) : 210;
-      const endTime = body?.endTime ?? Date.now();
-      const startTime = endTime - days * 24 * HOUR;
-      let symbols = body?.symbols?.filter(Boolean) ?? [];
-      if (!symbols.length && marketData) {
-        symbols = (await marketData.rankings()).rankings.slice(0, 50).map((item) => item.symbol);
-      }
-      if (!symbols.length) return response.status(400).json({ detail: '没有可回补的合约' });
-      const summary = await ingest.backfillSymbols(symbols, { startTime, endTime });
-      return response.json({ ...summary, days, startTime, endTime });
-    } catch (error) {
-      return next(error);
-    }
-  });
-
   // 异步回补任务：创建即返回，进度可轮询
   router.post('/backfill/runs', async (request, response, next) => {
     try {

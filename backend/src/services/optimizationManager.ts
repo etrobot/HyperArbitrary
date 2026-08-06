@@ -2,9 +2,7 @@
  * 参数寻优任务管理（Phase 6 的轻量实现）。
  *
  * 理想形态是 `worker_threads` + worker 自建只读 SQLite 连接，主线程统一落结果；
- * 本首版以「主线程串行队列 + 每 trial 检查取消 + 进度落库」落地，保证 API 健康
- * 检查和普通查询仍可用，并满足 unit 可测。后续可把 `run` 迁移到 worker 而保持
- * 相同的 manager/repository 契约。
+ * 主线程只负责排队、取消和落库；CPU 密集的 trials 在独立 Worker 中执行。
  */
 import type {
   OptimizationAxis,
@@ -13,10 +11,13 @@ import type {
   PairResearchResult,
   PortfolioBacktestConfig,
 } from '../../../shared/types.js';
-import { runOptimization, type OptimizerOptions } from '../optimization/optimizer.js';
-import { applyParams, signature } from '../optimization/searchSpace.js';
+import type { OptimizerOptions } from '../optimization/optimizer.js';
 import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { OptimizationRunRepository } from '../repositories/optimizations.js';
+import { runInWorker } from './workerRunner.js';
+import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
+import { TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { structuredLog } from '../util/structuredLog.js';
 
 export interface OptimizationManagerJob {
   pairs: PairResearchResult[];
@@ -32,50 +33,83 @@ export interface OptimizationManagerJob {
 
 export class OptimizationManager {
   private readonly cancelled = new Set<string>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly cancelBuffers = new Map<string, Int32Array>();
   private queue: Promise<void> = Promise.resolve();
 
   constructor(private readonly repository: OptimizationRunRepository) {}
 
   /** 命中已完成缓存则直接返回，否则排队执行。 */
   async run(job: OptimizationManagerJob): Promise<string> {
-    const cacheKey = job.cacheKey ?? signature(job.baseConfig, Object.fromEntries(job.axes.map((a) => [a.key, (a.min + a.max) / 2])), job.axes);
-    const cached = cacheKey ? this.repository.findByCacheKey(cacheKey) : null;
-    if (cached) return cached.id;
+    const cacheKey = job.cacheKey ?? JSON.stringify({
+      operation: 'optimization',
+      pairs: job.pairs.map((pair) => pair.pairId).sort(),
+      symbols: job.series.map((series) => series.symbol).sort(),
+      baseConfig: job.baseConfig,
+      axes: job.axes,
+      options: job.options ?? {},
+      datasetVersion: job.datasetVersion ?? null,
+      dataCutoff: job.dataCutoff ?? null,
+      strategyVersion: job.strategyVersion ?? null,
+      featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION,
+      trendConfigVersion: TREND_CONFIG_VERSION,
+    });
+    const cached = job.datasetVersion && cacheKey ? this.repository.findByCacheKey(cacheKey) : null;
+    if (cached) {
+      structuredLog({ level: 'info', module: 'optimizationManager', stage: 'cache_hit', operation: 'optimization', runId: cached.id, datasetVersion: job.datasetVersion, dataCutoff: job.dataCutoff, strategyVersion: job.strategyVersion, cacheHit: true });
+      return cached.id;
+    }
     const runId = this.repository.create(
       { pairs: job.pairs.map((p) => p.pairId), baseConfig: job.baseConfig, axes: job.axes },
       { cacheKey, strategyVersion: job.strategyVersion, datasetVersion: job.datasetVersion, dataCutoff: job.dataCutoff },
     );
+    structuredLog({ level: 'info', module: 'optimizationManager', stage: 'run_created', operation: 'optimization', runId, datasetVersion: job.datasetVersion, dataCutoff: job.dataCutoff, strategyVersion: job.strategyVersion });
     this.enqueue(runId, job);
     return runId;
   }
 
   private enqueue(runId: string, job: OptimizationManagerJob): void {
     this.queue = this.queue.then(async () => {
-      if (this.cancelled.has(runId)) return;
+      if (this.cancelled.has(runId)) {
+        this.repository.updateStatus(runId, { status: 'cancelled', stage: 'cancelled', error: 'cancelled by user' });
+        return;
+      }
       try {
-        const shouldAbort = () => this.cancelled.has(runId);
-        const result = runOptimization({
+        const controller = new AbortController();
+        const cancelBuffer = new Int32Array(new SharedArrayBuffer(4));
+        this.activeControllers.set(runId, controller);
+        this.cancelBuffers.set(runId, cancelBuffer);
+        this.repository.updateStatus(runId, { stage: 'worker' });
+        const result = await runInWorker('optimizationWorker', {
           pairs: job.pairs,
           series: job.series,
           baseConfig: job.baseConfig,
           axes: job.axes,
-          seed: job.baseConfig.seed,
           strategyVersion: job.strategyVersion,
           datasetVersion: job.datasetVersion,
           dataCutoff: job.dataCutoff,
-          options: { ...job.options, shouldAbort },
-        });
+          options: job.options ?? {},
+          cancelBuffer: cancelBuffer.buffer,
+        }, {
+          signal: controller.signal,
+          onProgress: (progress) => this.repository.updateProgress(runId, progress),
+        }) as OptimizationResult;
         // 落结果：result_json + trial 明细 + 敏感度
-        this.repository.updateStatus(runId, { status: 'completed', progress: 1, result });
+        structuredLog({ level: 'info', module: 'optimizationManager', stage: 'run_completed', operation: 'optimization', runId, datasetVersion: job.datasetVersion, dataCutoff: job.dataCutoff, strategyVersion: job.strategyVersion });
+        this.repository.updateStatus(runId, { status: 'completed', stage: 'completed', progress: 1, result });
         this.repository.saveTrials(runId, result.trials);
         this.repository.saveSensitivity(runId, result.sensitivity);
       } catch (error) {
         if (this.cancelled.has(runId)) {
-          this.repository.updateStatus(runId, { status: 'cancelled', progress: 0, error: 'cancelled by user' });
+          structuredLog({ level: 'warn', module: 'optimizationManager', stage: 'run_cancelled', operation: 'optimization', runId });
+          this.repository.updateStatus(runId, { status: 'cancelled', stage: 'cancelled', error: 'cancelled by user' });
         } else {
-          this.repository.updateStatus(runId, { status: 'failed', progress: 0, error: error instanceof Error ? error.message : String(error) });
+          structuredLog({ level: 'error', module: 'optimizationManager', stage: 'run_failed', operation: 'optimization', runId, error: error instanceof Error ? error.message : String(error) });
+          this.repository.updateStatus(runId, { status: 'failed', stage: 'worker', error: error instanceof Error ? error.message : String(error) });
         }
       } finally {
+        this.activeControllers.delete(runId);
+        this.cancelBuffers.delete(runId);
         this.cancelled.delete(runId);
       }
     });
@@ -83,6 +117,9 @@ export class OptimizationManager {
 
   cancel(runId: string): void {
     this.cancelled.add(runId);
+    const buffer = this.cancelBuffers.get(runId);
+    if (buffer) Atomics.store(buffer, 0, 1);
+    this.activeControllers.get(runId)?.abort();
   }
 
   get(id: string) {

@@ -1,20 +1,17 @@
-import { ArrowUpRight, BarChart3, Info, Layers3, ShieldCheck, Zap } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { CandleBar, MarketRankingItem, MarketRankingSnapshot } from '../../../../shared/types';
-import { money, number, percent, time } from '../../lib/format';
 import { fetchCandles } from '../../lib/api';
 import { MarketDetailPanel } from './MarketDetailPanel';
 import { VolumeRankingTable } from './VolumeRankingTable';
 
-interface Props { snapshot: MarketRankingSnapshot | null; selected: string | null; onSelect: (item: MarketRankingItem) => void; onClearSelection: () => void; onResearch: () => void; busy: boolean; }
+interface Props { snapshot: MarketRankingSnapshot | null; selected: string | null; onSelect: (item: MarketRankingItem) => void; onClearSelection: () => void; }
 
-export function MarketsPage({ snapshot, selected, onSelect, onClearSelection, onResearch, busy }: Props) {
+export function MarketsPage({ snapshot, selected, onSelect, onClearSelection }: Props) {
   const rows = snapshot?.rankings ?? [];
   const focus = rows.find((item) => item.symbol === selected) ?? null;
   const [candles, setCandles] = useState<CandleBar[]>([]);
   const [candleLoading, setCandleLoading] = useState(false);
   const [candleError, setCandleError] = useState<string | null>(null);
-  const totalVolume = rows.reduce((sum, row) => sum + row.dayNtlVlm, 0);
   useEffect(() => {
     if (!focus) { setCandles([]); return; }
     let cancelled = false;
@@ -24,5 +21,5 @@ export function MarketsPage({ snapshot, selected, onSelect, onClearSelection, on
     return () => { cancelled = true; };
   }, [focus?.symbol]);
 
-  return <div className="page-content markets-page"><section className="hero"><div><span className="eyebrow"><BarChart3 size={13} /> MARKET DISCOVERY / 01</span><h1>Liquidity <em>Universe</em></h1><p>成交额 Top 50 市场监控 · 点击列表查看详情与 1 小时 K 线。</p></div><div className="hero-actions"><div className="hero-note"><Info size={14} /><span>Last snapshot<br /><b>{time(snapshot?.capturedAt)}</b></span></div><button className="primary-button" onClick={onResearch} disabled={!snapshot || busy}><Zap size={15} /> {busy ? 'RUNNING…' : 'RUN RESEARCH'}</button></div></section><section className="metric-grid"><article className="metric-card"><span className="metric-icon green"><Layers3 size={17} /></span><div><small>UNIVERSE</small><strong>{snapshot?.universeCount ?? '—'}</strong><span>all perp markets</span></div></article><article className="metric-card green-card"><span className="metric-icon"><ShieldCheck size={17} /></span><div><small>TOP VOLUME POOL</small><strong>{snapshot?.eligibleCount ?? '—'}</strong><span>dayNtlVlm ranked</span></div></article><article className="metric-card"><span className="metric-icon amber"><ArrowUpRight size={17} /></span><div><small>TOP 50 NOTIONAL</small><strong>{money(totalVolume, 1, true)}</strong><span>24h turnover</span></div></article><article className="metric-card"><span className="metric-icon"><BarChart3 size={17} /></span><div><small>TOP MARKET</small><strong>{rows[0]?.displaySymbol ?? rows[0]?.symbol ?? '—'}</strong><span>{rows[0] ? money(rows[0].dayNtlVlm, 1, true) + ' / 24h' : 'waiting for data'}</span></div></article></section><div className="market-workspace"><section className="content-panel market-list-panel"><div className="section-heading"><div><span className="eyebrow">VOLUME RANKINGS</span><h2>成交额 Top 50</h2></div><div className="heading-meta"><span><i className="live-dot" /> {rows.length} markets shown</span><span>updated {time(snapshot?.capturedAt)}</span></div></div><div className="pool-explainer"><Info size={15} /><span>按 `dayNtlVlm` 降序取前 50；点击行在右侧查看详情。</span></div><VolumeRankingTable rows={rows} onSelect={onSelect} selected={selected} /></section><MarketDetailPanel market={focus} candles={candles} loading={candleLoading} error={candleError} onClose={onClearSelection} /></div></div>;
+  return <div className="p-2 min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col min-[1120px]:overflow-hidden"><div className="grid grid-cols-[minmax(0,1fr)_minmax(350px,430px)] gap-3 mt-3 min-[1120px]:mt-2.5 min-[1120px]:flex-1 min-[1120px]:min-h-0 max-[1120px]:grid-cols-1"><section className="mt-4 border border-hairline bg-surface-card rounded-xl min-w-0 min-h-0 flex flex-col min-[1120px]:mt-0 min-[1120px]:overflow-hidden"><div className="flex items-center justify-between gap-4 min-h-[67px] px-4 py-3.5 border-b border-hairline min-[1120px]:flex-none min-[1120px]:min-h-0 min-[1120px]:py-2.5 min-[1120px]:px-4"><div><h2 className="mt-1.5 text-primary text-base font-bold min-[1120px]:mt-1 min-[1120px]:text-sm">成交额 Top 50</h2></div><div className="inline-flex items-center gap-1.5 text-muted text-[11px] font-mono whitespace-nowrap"><span><i className="inline-block w-1.5 h-1.5 mr-1 rounded-full bg-accent-emerald" /> {rows.length} markets shown</span></div></div><VolumeRankingTable rows={rows} onSelect={onSelect} selected={selected} /></section><MarketDetailPanel market={focus} candles={candles} loading={candleLoading} error={candleError} onClose={onClearSelection} /></div></div>;
 }

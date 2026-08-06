@@ -98,6 +98,13 @@ export interface PairResearchResult {
   testLagEdge?: number;
   trendAdjustment?: number;
   foldPairs?: string[];
+  foldStats?: Array<{
+    foldIndex: number;
+    pValue: number;
+    fdrQValue: number;
+    permutationP: number;
+    hypothesisCount: number;
+  }>;
 }
 
 
@@ -115,6 +122,14 @@ export interface ResearchResult {
   generatedAt: string;
   summary: ResearchSummary;
   pairs: PairResearchResult[];
+  strategyVersion?: string;
+  featureEngineVersion?: string;
+  datasetVersion?: string | null;
+  dataCutoff?: number | null;
+  trendConfigVersion?: string;
+  seed?: number;
+  /** UI-only task metadata; it does not affect research calculations. */
+  cacheHit?: boolean;
 }
 
 export interface BacktestConfig {
@@ -195,6 +210,7 @@ export type PaperSkipReason =
   | 'max_positions'
   | 'symbol_exposure'
   | 'cost_floor'
+  | 'trend_filter'
   | 'size_rounding'
   | 'insufficient_cash'
   | 'missing_price'
@@ -214,8 +230,11 @@ export interface PaperTradingConfig {
   maxSymbolExposurePct: number;
   /** 预期收益至少为往返成本的多少倍 */
   costFloorMultiple: number;
-  takeProfitPct: number;
-  stopLossPct: number;
+  trendFilter: TrendFilterMode;
+  /** sigmaSpread * sqrt(maxHoldBars) 的止盈倍数，与组合回测一致 */
+  takeProfitSigmaMult: number;
+  /** sigmaSpread * sqrt(maxHoldBars) 的止损倍数，与组合回测一致 */
+  stopLossSigmaMult: number;
   /** null 表示按 clamp(2 * lag, 4, 24) 自动推导 */
   maxHoldBars: number | null;
   /** 信号使用的历史 bar 数 */
@@ -378,6 +397,8 @@ export interface PaperEvaluationResult {
   liquidated: boolean;
   /** 本次结算的 funding 合计（正数表示收入） */
   fundingSettled: number;
+  /** 本次持仓期间两条腿 funding 观测缺失比例；无待结算小时为 null。 */
+  fundingMissingRate: number | null;
   equity: PaperEquityPoint | null;
   marketCapturedAt: string | null;
   researchGeneratedAt: string | null;
@@ -508,6 +529,10 @@ export interface RollingFold {
   fdrPassedCount: number;
   permutationPassedCount: number;
   candidates: number;
+  /** 有效收益观测数，分别对应训练、验证和测试窗。 */
+  trainValidSamples: number;
+  validationValidSamples: number;
+  testValidSamples: number;
   seed: number;
 }
 
@@ -580,7 +605,9 @@ export interface PortfolioMetrics {
 export interface PortfolioEquityPoint {
   timestamp: number;
   equity: number;
+  /** 自由现金；已扣除已成交及排队订单占用的保证金。 */
   cash: number;
+  /** 仅持仓的未实现盈亏（含已结算 funding），不包含保证金。 */
   unrealizedPnl: number;
   grossNotional: number;
   openPositions: number;
@@ -641,8 +668,15 @@ export interface PortfolioBacktestResult {
   pairContributions: PairContribution[];
   trendContributions: TrendContribution[];
   warnings: string[];
+  /** 持仓期间两条腿 funding 观测缺失比例；无持仓观测时为 null。 */
+  fundingMissingRate: number | null;
   datasetVersion: string | null;
   dataCutoff: number | null;
+  strategyVersion?: string;
+  featureEngineVersion?: string;
+  trendConfigVersion?: string;
+  /** UI-only task metadata; it does not affect backtest calculations. */
+  cacheHit?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -663,6 +697,7 @@ export interface OptimizationConfig {
   strategyVersion: string;
   datasetVersion: string | null;
   dataCutoff: number | null;
+  trendConfigVersion?: string;
   seed: number;
   targetMaxTrials: number;
   coarseGridSize: number;
@@ -716,12 +751,15 @@ export interface OptimizationResult {
   best: PortfolioBacktestConfig;
   bestInSample: TrialMetric;
   bestValidation: TrialMetric;
+  /** 独立测试窗结果；参数选择完全不读取此字段。 */
+  test: TrialMetric;
   trials: OptimizationTrial[];
   sensitivity: OptimizationSensitivity;
   warnings: string[];
   completedAt: string;
   datasetVersion: string | null;
   dataCutoff: number | null;
+  trendConfigVersion?: string;
 }
 
 // ---------------------------------------------------------------------------

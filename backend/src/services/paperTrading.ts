@@ -19,7 +19,10 @@ import {
   DEFAULT_PAPER_ACCOUNT_NAME,
   DEFAULT_PAPER_INITIAL_CAPITAL,
   DEFAULT_RESEARCH_TTL_MS,
+  RESEARCH_STRATEGY_VERSION,
+  DEFAULT_SL_SIGMA_MULT,
   DEFAULT_TAKER_FEE_RATE,
+  DEFAULT_TP_SIGMA_MULT,
   SIGNAL_MIN_VOLATILITY_SAMPLES,
 } from '../../../shared/constants.js';
 import type {
@@ -38,8 +41,9 @@ import type {
   PaperSkippedCandidate,
   PaperTrade,
   PaperTradingConfig,
-  ResearchResult,
+  RollingResearchResult,
 } from '../../../shared/types.js';
+import { trendFilterAllows } from '../features/trend.js';
 import { impactFillPrice, meetsCostFloor, roundTripCostPct, takerFee } from '../backtest/costs.js';
 import {
   evaluatePairExit,
@@ -50,10 +54,13 @@ import {
   splitPairNotional,
 } from '../backtest/signals/leadLag.js';
 import type { DatabaseClient } from '../db/client.js';
-import { DEFAULT_RESEARCH_CONFIG, runResearch } from '../research/engine.js';
+import { DEFAULT_RESEARCH_CONFIG } from '../research/engine.js';
 import type { ResearchRunRepository } from '../repositories/pairs.js';
 import type { PaperRepository } from '../repositories/paper.js';
 import { HOUR, type HistoryIngestService, type MarketHistoryRepository } from './klineIngest.js';
+import { computeCoverage } from './dataCoverage.js';
+import { buildBacktestContext, getBacktestPairFeatures, markPriceFromContext, trendProfileFromContext, type BacktestContext } from '../backtest/context.js';
+import { runInWorker } from './workerRunner.js';
 
 export const DEFAULT_PAPER_CONFIG: PaperTradingConfig = {
   feeRate: DEFAULT_TAKER_FEE_RATE,
@@ -64,8 +71,9 @@ export const DEFAULT_PAPER_CONFIG: PaperTradingConfig = {
   maintenanceMarginRatio: DEFAULT_MAINTENANCE_MARGIN_RATIO,
   maxSymbolExposurePct: DEFAULT_MAX_SYMBOL_EXPOSURE_PCT,
   costFloorMultiple: COST_FLOOR_MULTIPLE,
-  takeProfitPct: 0.03,
-  stopLossPct: 0.02,
+  trendFilter: 'off',
+  takeProfitSigmaMult: DEFAULT_TP_SIGMA_MULT,
+  stopLossSigmaMult: DEFAULT_SL_SIGMA_MULT,
   maxHoldBars: null,
   lookbackBars: 240,
   researchTtlMs: DEFAULT_RESEARCH_TTL_MS,
@@ -77,6 +85,12 @@ export interface MarketSnapshotSource {
 
 export interface PaperResearchProvider {
   tradablePairs(ttlMs: number): Promise<{ pairs: PairResearchResult[]; generatedAt: string | null }>;
+}
+
+interface FundingSettlement {
+  amount: number;
+  samples: number;
+  missingSamples: number;
 }
 
 export interface PaperTradingDeps {
@@ -118,25 +132,58 @@ export class CachedResearchProvider implements PaperResearchProvider {
   async tradablePairs(
     ttlMs: number,
   ): Promise<{ pairs: PairResearchResult[]; generatedAt: string | null }> {
-    const cached = this.runs.latest(ttlMs);
-    if (cached) return { pairs: cached.result.pairs, generatedAt: cached.result.generatedAt };
-
+    const config = DEFAULT_RESEARCH_CONFIG;
     const snapshot = await this.marketData.rankings();
     const symbols = snapshot.rankings.map((item) => item.symbol);
     if (symbols.length < 2) return { pairs: [], generatedAt: null };
 
-    const config = DEFAULT_RESEARCH_CONFIG;
-    const endTime = Date.now();
+    // The cutoff is part of the cache contract. Hour alignment keeps the TTL
+    // cache reusable within one hourly data boundary.
+    const endTime = alignToHour(Date.now());
     const startTime = endTime - (config.lookbackBars + config.maxLagBars + 24) * HOUR;
     await this.ingest?.backfillSymbols(symbols, { startTime, endTime });
 
     const bars = this.history.candles(symbols, startTime, endTime);
+    const coverage = computeCoverage({
+      rows: bars.map((bar) => ({ symbol: bar.symbol, timestamp: bar.timestamp })),
+      symbols,
+      requestedStart: startTime,
+      requestedEnd: endTime,
+    });
+    const cached = coverage.datasetVersion
+      ? this.runs.latest(ttlMs, config, {
+        strategyVersion: RESEARCH_STRATEGY_VERSION,
+        datasetVersion: coverage.datasetVersion,
+        dataCutoff: endTime,
+      })
+      : null;
+    if (cached) return { pairs: cached.result.pairs, generatedAt: cached.result.generatedAt };
+
+    const barsBySymbol = new Map<string, typeof bars>();
+    for (const bar of bars) {
+      const bucket = barsBySymbol.get(bar.symbol);
+      if (bucket) bucket.push(bar);
+      else barsBySymbol.set(bar.symbol, [bar]);
+    }
     const series = symbols
-      .map((symbol) => ({ symbol, bars: bars.filter((bar) => bar.symbol === symbol) }))
+      .map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [] }))
       .filter((item) => item.bars.length > 0);
     if (series.length < 2) return { pairs: [], generatedAt: null };
 
-    const result: ResearchResult = runResearch({ series, config });
+    // Paper evaluation is called from an HTTP request or the scheduler. Keep
+    // the CPU-heavy rolling scan off that event loop, just like the formal
+    // research runs API. The result shape is intentionally shared by both
+    // single and rolling research consumers.
+    const result = await runInWorker<unknown, RollingResearchResult>('researchWorker', {
+      series,
+      config,
+      options: {
+        folds: 3,
+        trend: true,
+        strategyVersion: RESEARCH_STRATEGY_VERSION,
+        dataCutoff: endTime,
+      },
+    });
     this.runs.save(result.config, result);
     this.runs.prune();
     return { pairs: result.pairs, generatedAt: result.generatedAt };
@@ -286,17 +333,17 @@ export class PaperTradingService {
   // 定价
   // -------------------------------------------------------------------------
 
-  /** 行情快照缺该合约时（例如已掉出 Top 50）退回最近一根已收盘 K 线的收盘价。 */
+  /** 行情快照缺该合约时（例如已掉出 Top 50）保持缺价，不使用旧 close 回退。 */
   private priceOf(
     symbol: string,
     market: MarketRankingSnapshot | null,
     barTimestamp: number,
+    context?: BacktestContext,
   ): number | null {
     const live = market?.rankings.find((item) => item.symbol === symbol);
     if (live && Number.isFinite(live.markPx) && live.markPx > 0) return live.markPx;
-    const bars = this.deps.history.candles([symbol], barTimestamp - 48 * HOUR, barTimestamp);
-    const last = bars.at(-1);
-    return last && last.close > 0 ? last.close : null;
+    if (context) return markPriceFromContext(context, symbol, barTimestamp);
+    return null;
   }
 
   /** 按 impact 深度取成交价；盘口缺失时退回 markPx / 收盘价并记 0 滑点（成本未建模）。 */
@@ -305,13 +352,14 @@ export class PaperTradingService {
     direction: 1 | -1,
     market: MarketRankingSnapshot,
     barTimestamp: number,
+    context?: BacktestContext,
   ): Fill | null {
     const live = market.rankings.find((item) => item.symbol === symbol);
     if (live) {
       const fill = impactFillPrice(live as AssetContext, direction);
       if (fill.price > 0) return { price: fill.price, slippage: fill.slippagePct };
     }
-    const fallback = this.priceOf(symbol, market, barTimestamp);
+    const fallback = this.priceOf(symbol, market, barTimestamp, context);
     return fallback === null ? null : { price: fallback, slippage: 0 };
   }
 
@@ -377,6 +425,7 @@ export class PaperTradingService {
       skipped: [],
       liquidated: false,
       fundingSettled: 0,
+      fundingMissingRate: null,
       equity: null,
       marketCapturedAt: null,
       researchGeneratedAt: null,
@@ -400,15 +449,21 @@ export class PaperTradingService {
       symbols.add(pair.leader);
       symbols.add(pair.follower);
     }
+    const historyStartTime = barTimestamp
+      - (account.config.lookbackBars + DEFAULT_MAX_LAG_BARS + 24) * HOUR;
     if (symbols.size && this.deps.ingest) {
-      const startTime = barTimestamp
-        - (account.config.lookbackBars + DEFAULT_MAX_LAG_BARS + 24) * HOUR;
-      await this.deps.ingest.backfillSymbols([...symbols], { startTime, endTime: now });
+      await this.deps.ingest.backfillSymbols([...symbols], { startTime: historyStartTime, endTime: now });
     }
 
     try {
+      const contextSeries = [...symbols].map((symbol) => ({
+        symbol,
+        bars: this.deps.history.candles([symbol], historyStartTime, barTimestamp),
+        funding: [],
+      }));
+      const context = buildBacktestContext({ series: contextSeries, dataCutoff: barTimestamp });
       return {
-        ...this.runEvaluation({ account, market, candidates, barTimestamp }),
+        ...this.runEvaluation({ account, market, candidates, barTimestamp, context }),
         marketCapturedAt: market.capturedAt,
         researchGeneratedAt: research.generatedAt,
       };
@@ -457,8 +512,9 @@ export class PaperTradingService {
     market: MarketRankingSnapshot;
     candidates: PairResearchResult[];
     barTimestamp: number;
+    context: BacktestContext;
   }): PaperEvaluationResult {
-    const { account, market, candidates, barTimestamp } = input;
+    const { account, market, candidates, barTimestamp, context } = input;
     const config = account.config;
 
     return this.deps.database.transaction(() => {
@@ -469,17 +525,22 @@ export class PaperTradingService {
       // 同一 bar 同一配对只允许一笔订单（paper_orders 唯一约束）。
       const touched = new Set<string>();
       let fundingSettled = 0;
+      let fundingSamples = 0;
+      let missingFundingSamples = 0;
       let liquidated = false;
 
       // 1. funding 逐小时结算
       for (const position of this.deps.repository.openPositions(account.id)) {
-        fundingSettled += this.settleFunding(position, barTimestamp);
+        const settlement = this.settleFunding(position, barTimestamp);
+        fundingSettled += settlement.amount;
+        fundingSamples += settlement.samples;
+        missingFundingSamples += settlement.missingSamples;
       }
 
       // 2. 先平仓
       for (const position of this.deps.repository.openPositions(account.id)) {
-        const leaderPrice = this.priceOf(position.leaderLeg.symbol, market, barTimestamp);
-        const followerPrice = this.priceOf(position.followerLeg.symbol, market, barTimestamp);
+        const leaderPrice = this.priceOf(position.leaderLeg.symbol, market, barTimestamp, context);
+        const followerPrice = this.priceOf(position.followerLeg.symbol, market, barTimestamp, context);
         const marked = this.markPosition(position, leaderPrice, followerPrice);
         // 拿不到价格就保持持仓：配对掉出研究池不是强平理由（Phase 6）。
         if (marked.grossReturn === null) continue;
@@ -501,6 +562,7 @@ export class PaperTradingService {
           barTimestamp,
           reason,
           feeRate: config.feeRate,
+          context,
         });
         if (trade) {
           closed.push(trade);
@@ -509,7 +571,7 @@ export class PaperTradingService {
       }
 
       // 3. 强平检查：口径同 open-alpha-arena 的 equity / marginUsed
-      let marked = this.markAll(account.id, market, barTimestamp);
+      let marked = this.markAll(account.id, market, barTimestamp, context);
       let equity = this.equityOf(ledger.cash, marked);
       const marginUsed = marked.reduce((sum, item) => sum + item.position.margin, 0);
       if (marginUsed > 0 && equity / marginUsed < config.maintenanceMarginRatio) {
@@ -519,8 +581,9 @@ export class PaperTradingService {
             position: item.position,
             market,
             barTimestamp,
-            reason: 'liquidation',
-            feeRate: config.feeRate,
+          reason: 'liquidation',
+          feeRate: config.feeRate,
+          context,
           });
           if (trade) {
             closed.push(trade);
@@ -529,7 +592,7 @@ export class PaperTradingService {
         }
         ledger.liquidate(Date.now());
         liquidated = true;
-        marked = this.markAll(account.id, market, barTimestamp);
+        marked = this.markAll(account.id, market, barTimestamp, context);
         equity = this.equityOf(ledger.cash, marked);
       }
 
@@ -547,6 +610,7 @@ export class PaperTradingService {
           touched,
           opened,
           skipped,
+          context,
         });
       } else {
         for (const pair of candidates) {
@@ -563,7 +627,7 @@ export class PaperTradingService {
       }
 
       // 5. 权益快照。它的主键同时是「这个 bar 已经跑过」的标记。
-      const finalMarked = this.markAll(account.id, market, barTimestamp);
+      const finalMarked = this.markAll(account.id, market, barTimestamp, context);
       const point: PaperEquityPoint = {
         barTimestamp,
         cash: ledger.cash,
@@ -584,6 +648,7 @@ export class PaperTradingService {
         skipped,
         liquidated,
         fundingSettled,
+        fundingMissingRate: fundingSamples ? missingFundingSamples / fundingSamples : null,
         equity: point,
         marketCapturedAt: null,
         researchGeneratedAt: null,
@@ -595,11 +660,12 @@ export class PaperTradingService {
     accountId: string,
     market: MarketRankingSnapshot,
     barTimestamp: number,
+    context?: BacktestContext,
   ): MarkedPosition[] {
     return this.deps.repository.openPositions(accountId).map((position) => this.markPosition(
       position,
-      this.priceOf(position.leaderLeg.symbol, market, barTimestamp),
-      this.priceOf(position.followerLeg.symbol, market, barTimestamp),
+      this.priceOf(position.leaderLeg.symbol, market, barTimestamp, context),
+      this.priceOf(position.followerLeg.symbol, market, barTimestamp, context),
     ));
   }
 
@@ -618,13 +684,16 @@ export class PaperTradingService {
    * 逐小时结算 funding。缺数据的小时不推进水位，也不用当前值回填
    * （DATA_MODEL 第 4 节），等回补补齐后下一次评估自然会补上。
    */
-  private settleFunding(position: PaperPosition, barTimestamp: number): number {
+  private settleFunding(position: PaperPosition, barTimestamp: number): FundingSettlement {
     const from = position.fundingSettledThrough + 1;
     const to = barTimestamp + 1;
-    if (from >= to) return 0;
+    if (from >= to) return { amount: 0, samples: 0, missingSamples: 0 };
     const leaderRows = this.deps.history.funding(position.leaderLeg.symbol, from, to);
     const followerRows = this.deps.history.funding(position.followerLeg.symbol, from, to);
-    if (!leaderRows.length && !followerRows.length) return 0;
+    const expectedHours = Math.max(0, Math.floor((to - from) / HOUR));
+    const expectedSamples = expectedHours * 2;
+    const missingSamples = Math.max(0, expectedHours - leaderRows.length) + Math.max(0, expectedHours - followerRows.length);
+    if (!leaderRows.length && !followerRows.length) return { amount: 0, samples: expectedSamples, missingSamples };
 
     let accrued = 0;
     let watermark = position.fundingSettledThrough;
@@ -642,7 +711,7 @@ export class PaperTradingService {
       position.fundingAccrued + accrued,
       watermark,
     );
-    return accrued;
+    return { amount: accrued, samples: expectedSamples, missingSamples };
   }
 
   private newLedger(account: PaperAccount): Ledger {
@@ -685,17 +754,19 @@ export class PaperTradingService {
     barTimestamp: number;
     reason: PaperExitReason;
     feeRate: number;
+    context?: BacktestContext;
   }): PaperTrade | null {
-    const { ledger, position, market, barTimestamp, reason, feeRate } = input;
+    const { ledger, position, market, barTimestamp, reason, feeRate, context } = input;
     // 平仓方向与开仓相反：多头腿卖出、空头腿买回。
     const leaderExit: 1 | -1 = position.leaderLeg.direction === 1 ? -1 : 1;
     const followerExit: 1 | -1 = position.followerLeg.direction === 1 ? -1 : 1;
-    const leaderFill = this.fillPrice(position.leaderLeg.symbol, leaderExit, market, barTimestamp);
+    const leaderFill = this.fillPrice(position.leaderLeg.symbol, leaderExit, market, barTimestamp, context);
     const followerFill = this.fillPrice(
       position.followerLeg.symbol,
       followerExit,
       market,
       barTimestamp,
+      context,
     );
     if (!leaderFill || !followerFill) return null;
 
@@ -809,7 +880,44 @@ export class PaperTradingService {
     pair: PairResearchResult,
     barTimestamp: number,
     lookbackBars: number,
+    context?: BacktestContext,
   ): PairReturns | null {
+    const latestHourlySegment = (timestamps: number[]): number[] => {
+      if (!timestamps.length) return [];
+      let segmentStart = timestamps.length - 1;
+      while (segmentStart > 0 && timestamps[segmentStart]! - timestamps[segmentStart - 1]! === HOUR) segmentStart -= 1;
+      return timestamps.slice(Math.max(segmentStart, timestamps.length - (lookbackBars + 2)));
+    };
+    if (context) {
+      const leaderBars = context.barsBySymbol.get(pair.leader);
+      const followerBars = context.barsBySymbol.get(pair.follower);
+      if (!leaderBars || !followerBars) return null;
+      const timestamps = [...leaderBars.keys()]
+        .filter((timestamp) => {
+          const leader = leaderBars.get(timestamp);
+          const follower = followerBars.get(timestamp);
+          return follower !== undefined && timestamp < barTimestamp
+            && leader !== undefined && Number.isFinite(leader.close) && leader.close > 0
+            && Number.isFinite(follower.close) && follower.close > 0;
+        })
+        .sort((a, b) => a - b)
+      const segment = latestHourlySegment(timestamps);
+      if (segment.length < SIGNAL_MIN_VOLATILITY_SAMPLES + 2) return null;
+      const leaderReturns: number[] = [];
+      const followerReturns: number[] = [];
+      for (let index = 1; index < segment.length; index += 1) {
+        const previous = segment[index - 1]!;
+        const current = segment[index]!;
+        const previousLeader = leaderBars.get(previous)!.close;
+        const currentLeader = leaderBars.get(current)!.close;
+        const previousFollower = followerBars.get(previous)!.close;
+        const currentFollower = followerBars.get(current)!.close;
+        if (!(previousLeader > 0 && currentLeader > 0 && previousFollower > 0 && currentFollower > 0)) return null;
+        leaderReturns.push(Math.log(currentLeader / previousLeader));
+        followerReturns.push(Math.log(currentFollower / previousFollower));
+      }
+      return { leaderReturns, followerReturns, lastTimestamp: segment.at(-1)! };
+    }
     const startTime = barTimestamp - (lookbackBars + 2) * HOUR;
     const bars = this.deps.history.candles([pair.leader, pair.follower], startTime, barTimestamp);
     const leaderCloses = new Map<number, number>();
@@ -822,17 +930,18 @@ export class PaperTradingService {
     const timestamps = [...leaderCloses.keys()]
       .filter((timestamp) => followerCloses.has(timestamp))
       .sort((a, b) => a - b);
-    if (timestamps.length < SIGNAL_MIN_VOLATILITY_SAMPLES + 2) return null;
+    const segment = latestHourlySegment(timestamps);
+    if (segment.length < SIGNAL_MIN_VOLATILITY_SAMPLES + 2) return null;
 
     const leaderReturns: number[] = [];
     const followerReturns: number[] = [];
-    for (let index = 1; index < timestamps.length; index += 1) {
-      const previous = timestamps[index - 1]!;
-      const current = timestamps[index]!;
+    for (let index = 1; index < segment.length; index += 1) {
+      const previous = segment[index - 1]!;
+      const current = segment[index]!;
       leaderReturns.push(Math.log(leaderCloses.get(current)! / leaderCloses.get(previous)!));
       followerReturns.push(Math.log(followerCloses.get(current)! / followerCloses.get(previous)!));
     }
-    return { leaderReturns, followerReturns, lastTimestamp: timestamps.at(-1)! };
+    return { leaderReturns, followerReturns, lastTimestamp: segment.at(-1)! };
   }
 
   private openCandidates(input: {
@@ -847,8 +956,9 @@ export class PaperTradingService {
     touched: Set<string>;
     opened: PaperTrade[];
     skipped: PaperSkippedCandidate[];
+    context?: BacktestContext;
   }): void {
-    const { account, config, market, candidates, barTimestamp, ledger, equity } = input;
+    const { account, config, market, candidates, barTimestamp, ledger, equity, context } = input;
     const heldPairs = new Set(input.held.map((position) => position.pairKey));
     // 单标的按净名义敞口统计，方向相反的两腿净额化（STRATEGY.md 7.1）。
     const netExposure = new Map<string, number>();
@@ -880,41 +990,82 @@ export class PaperTradingService {
       const followerMarket = market.rankings.find((item) => item.symbol === pair.follower);
       if (!leaderMarket || !followerMarket) { skip(pair, 'missing_price', null); continue; }
 
-      const returns = this.pairReturns(pair, barTimestamp, config.lookbackBars);
+      const returns = this.pairReturns(pair, barTimestamp, config.lookbackBars, context);
       // 最近一根已收盘 bar 必须就是上一个小时，否则是陈旧数据，不能当作新冲击。
       if (!returns || returns.lastTimestamp < barTimestamp - HOUR) {
         skip(pair, 'insufficient_history', null);
         continue;
       }
 
-      const signal = evaluateShockSignal({
-        leaderReturns: returns.leaderReturns,
-        index: returns.leaderReturns.length - 1,
-        signalZ: config.signalZ,
-        relationSign: pair.relationSign,
-      });
+      const features = context ? getBacktestPairFeatures(context, pair) : null;
+      const latestGlobalIndex = context?.timestampIndex.get(returns.lastTimestamp);
+      const latestLocalIndex = latestGlobalIndex === undefined || !features
+        ? -1
+        : features.localIndexByGlobal[latestGlobalIndex]!;
+      const signal = latestLocalIndex >= 0 && features
+        ? evaluateShockSignal({
+          leaderReturns: features.leaderReturns,
+          index: latestLocalIndex,
+          signalZ: config.signalZ,
+          relationSign: pair.relationSign,
+          precomputedVolatility: features.signalVolatility[latestLocalIndex],
+        })
+        : evaluateShockSignal({
+          leaderReturns: returns.leaderReturns,
+          index: returns.leaderReturns.length - 1,
+          signalZ: config.signalZ,
+          relationSign: pair.relationSign,
+        });
       if (!signal.triggered) { skip(pair, 'no_signal', signal.z); continue; }
+
+      if (config.trendFilter !== 'off') {
+        // Paper 在当前整点评估上一根已收盘 bar；barTimestamp 本身通常还没有
+        // candle，因此趋势必须与冲击信号使用同一个 lastTimestamp。
+        const profile = context && latestGlobalIndex !== undefined
+          ? trendProfileFromContext(context, pair.follower, latestGlobalIndex)
+          : null;
+        if (!profile || !trendFilterAllows({ profile, mode: config.trendFilter })) {
+          skip(pair, 'trend_filter', signal.z);
+          continue;
+        }
+      }
+
+      const beta = features?.beta ?? pairBeta(returns.followerReturns, returns.leaderReturns);
+      const sigmaSpread = features?.sigmaSpread ?? (() => {
+        if (!returns.leaderReturns.length) return 0;
+        let sum = 0;
+        for (let index = 0; index < returns.leaderReturns.length; index += 1) {
+          const spread = returns.followerReturns[index]! - beta * returns.leaderReturns[index]!;
+          sum += spread * spread;
+        }
+        return Math.sqrt(sum / returns.leaderReturns.length);
+      })();
+      const maxHoldBars = resolveMaxHoldBars(pair.lagBars, config.maxHoldBars);
+      const scale = Math.sqrt(maxHoldBars);
+      const takeProfitPct = config.takeProfitSigmaMult * sigmaSpread * scale;
+      const stopLossPct = config.stopLossSigmaMult * sigmaSpread * scale;
+      const expectedReturnPct = Math.abs(signal.z ?? config.signalZ) * sigmaSpread * scale;
 
       const cost = roundTripCostPct({
         feeRate: config.feeRate,
         leaderSpreadBps: leaderMarket.spreadBps,
         followerSpreadBps: followerMarket.spreadBps,
       });
-      if (!meetsCostFloor(config.takeProfitPct, cost, config.costFloorMultiple)) {
+      if (!(expectedReturnPct > 0) || !meetsCostFloor(expectedReturnPct, cost, config.costFloorMultiple)) {
         skip(pair, 'cost_floor', signal.z);
         continue;
       }
 
-      const leaderFill = this.fillPrice(pair.leader, signal.leaderDirection, market, barTimestamp);
+      const leaderFill = this.fillPrice(pair.leader, signal.leaderDirection, market, barTimestamp, context);
       const followerFill = this.fillPrice(
         pair.follower,
         signal.followerDirection,
         market,
         barTimestamp,
+        context,
       );
       if (!leaderFill || !followerFill) { skip(pair, 'missing_price', signal.z); continue; }
 
-      const beta = pairBeta(returns.followerReturns, returns.leaderReturns);
       const target = Math.max(0, equity) * config.positionPct;
       const split = splitPairNotional(target, beta);
       const leaderSize = roundSize(split.leaderNotional / leaderFill.price, leaderMarket.szDecimals);
@@ -989,9 +1140,9 @@ export class PaperTradingService {
         fundingAccrued: 0,
         // 开仓这一小时的 funding 不由本仓位承担，从下一小时开始计提。
         fundingSettledThrough: barTimestamp,
-        takeProfitPct: config.takeProfitPct,
-        stopLossPct: config.stopLossPct,
-        maxHoldBars: resolveMaxHoldBars(pair.lagBars, config.maxHoldBars),
+        takeProfitPct,
+        stopLossPct,
+        maxHoldBars,
         entryBarTimestamp: barTimestamp,
       });
       const trade = this.deps.repository.insertTrade({

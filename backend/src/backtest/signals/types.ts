@@ -12,7 +12,7 @@ export type PairSide = PaperPositionSide;
 
 export interface ShockSignalInput {
   /** 领先腿的逐 bar 对数收益，下标与共同时间轴对齐 */
-  leaderReturns: number[];
+  leaderReturns: ArrayLike<number>;
   /** 待判定的收益下标；波动率只用该下标之前的样本估计 */
   index: number;
   /** 冲击触发的 z 分数门槛 */
@@ -23,6 +23,8 @@ export interface ShockSignalInput {
   lookbackBars?: number;
   /** 估计波动率所需最少样本，默认 SIGNAL_MIN_VOLATILITY_SAMPLES */
   minSamples?: number;
+  /** Optional context/runtime precomputed volatility for this index. */
+  precomputedVolatility?: number;
 }
 
 export interface ShockSignal {

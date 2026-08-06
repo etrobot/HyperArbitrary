@@ -21,6 +21,7 @@ interface RunRow {
   dataset_version: string | null;
   data_cutoff: number | null;
   cache_key: string | null;
+  stage: string | null;
   config_json: string | null;
   result_json: string | null;
   error: string | null;
@@ -39,14 +40,15 @@ export class OptimizationRunRepository {
     return id;
   }
 
-  updateStatus(id: string, patch: { status?: OptimizationStatus; progress?: number; result?: OptimizationResult | null; error?: string }): void {
+  updateStatus(id: string, patch: { status?: OptimizationStatus; progress?: number; result?: OptimizationResult | null; error?: string; stage?: string }): void {
     this.database.db.prepare(`
-      UPDATE optimization_runs SET status = ?, progress = ?, result_json = ?, error = ?, completed_at = ?
-      WHERE id = ?
+      UPDATE optimization_runs SET status = ?, progress = COALESCE(?, progress), result_json = ?, stage = ?, error = ?, completed_at = ?
+      WHERE id = ? AND status = 'running'
     `).run(
       patch.status ?? 'running',
-      patch.progress ?? 0,
+      patch.progress ?? null,
       patch.result !== undefined ? JSON.stringify(patch.result) : null,
+      patch.stage ?? 'running',
       patch.error ?? null,
       patch.status === 'completed' || patch.status === 'failed' || patch.status === 'cancelled' ? Date.now() : null,
       id,
@@ -54,10 +56,10 @@ export class OptimizationRunRepository {
   }
 
   updateProgress(id: string, progress: number): void {
-    this.database.db.prepare('UPDATE optimization_runs SET progress = ? WHERE id = ?').run(progress, id);
+    this.database.db.prepare("UPDATE optimization_runs SET progress = ? WHERE id = ? AND status = 'running'").run(progress, id);
   }
 
-  getById(id: string): { id: string; createdAt: number; status: OptimizationStatus; progress: number; strategyVersion: string | null; datasetVersion: string | null; dataCutoff: number | null; cacheKey: string | null; config: unknown; result: OptimizationResult | null; error: string | null } | null {
+  getById(id: string): { id: string; createdAt: number; status: OptimizationStatus; progress: number; strategyVersion: string | null; datasetVersion: string | null; dataCutoff: number | null; cacheKey: string | null; stage: string | null; config: unknown; result: OptimizationResult | null; error: string | null } | null {
     const row = this.database.db.prepare('SELECT * FROM optimization_runs WHERE id = ?').get(id) as RunRow | undefined;
     if (!row) return null;
     let config: unknown = null;
@@ -74,6 +76,7 @@ export class OptimizationRunRepository {
       datasetVersion: row.dataset_version,
       dataCutoff: row.data_cutoff,
       cacheKey: row.cache_key,
+      stage: row.stage,
       config,
       result,
       error: row.error,
@@ -88,7 +91,7 @@ export class OptimizationRunRepository {
     try { if (row.config_json) config = JSON.parse(row.config_json); } catch { /* ignore */ }
     try { if (row.result_json) result = JSON.parse(row.result_json) as OptimizationResult; } catch { /* ignore */ }
     const status = 'completed' as OptimizationStatus;
-    return { id: row.id, createdAt: row.created_at, status, progress: row.progress, strategyVersion: row.strategy_version, datasetVersion: row.dataset_version, dataCutoff: row.data_cutoff, cacheKey: row.cache_key, config, result, error: row.error };
+    return { id: row.id, createdAt: row.created_at, status, progress: row.progress, strategyVersion: row.strategy_version, datasetVersion: row.dataset_version, dataCutoff: row.data_cutoff, cacheKey: row.cache_key, stage: row.stage, config, result, error: row.error };
   }
 
   saveTrials(runId: string, trials: OptimizationTrial[]): void {

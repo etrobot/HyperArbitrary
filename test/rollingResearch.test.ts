@@ -25,6 +25,13 @@ test('滚动研究可恢复合成 lag-2 配对，并给出稳定性特征', () =
   assert.ok(hit!.foldsSelected !== undefined && hit!.foldsSelected >= 1);
   assert.ok(hit!.selectionRate !== undefined);
   assert.ok(hit!.lagStability !== undefined);
+  assert.ok(hit!.foldStats?.length);
+  for (const fold of hit!.foldStats ?? []) {
+    assert.ok(Number.isFinite(fold.pValue));
+    assert.ok(Number.isFinite(fold.fdrQValue));
+    assert.ok(Number.isFinite(fold.permutationP));
+    assert.ok(fold.hypothesisCount > 0);
+  }
 });
 
 test('滚动研究同一 seed 结果可复现', () => {
@@ -34,6 +41,19 @@ test('滚动研究同一 seed 结果可复现', () => {
   const a = runRollingResearch({ series: [{ symbol: 'BTC', bars: makeBars('BTC', leader) }, { symbol: 'ETH', bars: makeBars('ETH', follower) }], config, options: opts });
   const b = runRollingResearch({ series: [{ symbol: 'BTC', bars: makeBars('BTC', leader) }, { symbol: 'ETH', bars: makeBars('ETH', follower) }], config, options: opts });
   assert.deepEqual(a.pairs.map((p) => [p.pairId, p.score]), b.pairs.map((p) => [p.pairId, p.score]));
+});
+
+test('滚动研究为请求的多折保留滚动历史，不静默退化为单折', () => {
+  const values = Array.from({ length: 1800 }, (_, i) => Math.sin(i * 0.37) * 0.01);
+  const result = runRollingResearch({
+    series: [
+      { symbol: 'BTC', bars: makeBars('BTC', values) },
+      { symbol: 'ETH', bars: makeBars('ETH', values.map((value, i) => value * 0.8 + Math.cos(i * 0.11) * 0.0002)) },
+    ],
+    config: { lookbackBars: 720, maxLagBars: 4, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
+    options: { folds: 3, rollStepBars: 60, seed: 19, trend: false, validationRatio: 0.2 },
+  });
+  assert.equal(result.folds.length, 3);
 });
 
 test('验证窗样本不足时淘汰候选，禁止回退训练结果（退化修复）', () => {
@@ -47,4 +67,17 @@ test('验证窗样本不足时淘汰候选，禁止回退训练结果（退化�
   const hit = result.pairs.find((p) => p.leader === 'BTC' && p.follower === 'ETH');
   assert.equal(hit, undefined, '验证窗不足时必须淘汰候选');
   void HOUR;
+});
+
+test('滚动研究无候选时仍返回完整 completed 形状摘要', () => {
+  const values = Array.from({ length: 700 }, (_, i) => Math.sin(i * 0.43) * 0.01);
+  const result = runRollingResearch({
+    series: [{ symbol: 'BTC', bars: makeBars('BTC', values) }, { symbol: 'ETH', bars: makeBars('ETH', values.map((value, i) => value * 0.7 + Math.cos(i) * 0.001)) }],
+    config: { lookbackBars: 600, maxLagBars: 4, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
+    options: { folds: 2, rollStepBars: 60, seed: 11, trend: false, validationRatio: 0.2 },
+  });
+  assert.deepEqual(result.pairs, []);
+  assert.ok(result.folds.length >= 1);
+  assert.ok(result.summary.hypothesisCount > 0);
+  assert.ok(result.dataCutoff > 0);
 });

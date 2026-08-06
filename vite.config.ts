@@ -11,7 +11,7 @@ export default defineConfig({
   root: resolve(root, 'frontend'),
   plugins: [react(), tailwindcss()],
   server: {
-    port: 5173,
+    port: 5180,
     strictPort: true,
     proxy: {
       '/api': 'http://127.0.0.1:8000',

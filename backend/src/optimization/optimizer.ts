@@ -12,8 +12,11 @@ import type {
 } from '../../../shared/types.js';
 import { createRng } from '../util/rng.js';
 import { runPortfolioBacktest, type BacktestSeries, type PortfolioWindow } from '../backtest/portfolioEngine.js';
+import { buildBacktestContext } from '../backtest/context.js';
 import { selectionObjective, trialMetric } from './objective.js';
 import { applyParams, clampValue, signature } from './searchSpace.js';
+import { PORTFOLIO_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { structuredLog } from '../util/structuredLog.js';
 
 export interface OptimizerOptions {
   coarseGridSize?: number;
@@ -23,6 +26,8 @@ export interface OptimizerOptions {
   targetMaxTrials?: number;
   /** 每次 trial 后被检查；返回 true 时中止后续计算。 */
   shouldAbort?: () => boolean;
+  /** Worker-only callback, called after each evaluated or cached trial. */
+  progress?: (progress: number) => void;
 }
 
 export interface OptimizationInput {
@@ -55,12 +60,17 @@ export function runOptimization(input: OptimizationInput): OptimizationResult {
   const multiStartSeeds = Math.max(1, Math.trunc(input.options?.multiStartSeeds ?? DEFAULT_MULTI_START_SEEDS));
   const sensitivitySteps = Math.max(2, Math.trunc(input.options?.sensitivityNeighborSteps ?? DEFAULT_SENSITIVITY_NEIGHBOR_STEPS));
   const targetMaxTrials = Math.max(20, Math.trunc(input.options?.targetMaxTrials ?? 400));
+  // Build the immutable market index once. Every train/validation/test trial
+  // reads the same buffers; parameter search must only rerun the state machine.
+  const context = buildBacktestContext({ series: input.series, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff });
 
-  const { trainWindow, validationWindow, testWindow, timeline } = splitWindows(input.series);
+  // Derive folds from the cutoff-filtered Context timeline. Future bars may
+  // be present in an isolation fixture but must not affect the holdout split.
+  const { trainWindow, validationWindow, testWindow, timeline } = splitWindows(context.timestamps);
   const evalSplit = (params: Record<string, number>) => {
     const config = applyParams(input.baseConfig, params, input.axes);
-    const inSample = runPortfolioBacktest({ pairs: input.pairs, series: input.series, config, window: trainWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
-    const validation = runPortfolioBacktest({ pairs: input.pairs, series: input.series, config, window: validationWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
+    const inSample = runPortfolioBacktest({ pairs: input.pairs, series: input.series, context, config, window: trainWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
+    const validation = runPortfolioBacktest({ pairs: input.pairs, series: input.series, context, config, window: validationWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
     return {
       trial: trialMetric(validation),
       inSample: trialMetric(inSample),
@@ -79,12 +89,18 @@ export function runOptimization(input: OptimizationInput): OptimizationResult {
     const cached = cache.get(key);
     const start = Date.now();
     if (cached) {
-      trials.push({ index: index++, params: { ...params }, stage, inSample: cached.inSample, validation: cached.trial, durationMs: Date.now() - start, cacheHit: true });
+      const durationMs = Date.now() - start;
+      trials.push({ index: index++, params: { ...params }, stage, inSample: cached.inSample, validation: cached.trial, durationMs, cacheHit: true });
+      structuredLog({ level: 'debug', module: 'optimizer', stage: 'trial_cache_hit', operation: 'optimization', durationMs, cacheHit: true, message: signature(input.baseConfig, params, input.axes) });
+      input.options?.progress?.(Math.min(0.95, trials.length / targetMaxTrials));
       return cached.trial;
     }
     const result = evalSplit(params);
     cache.set(key, result);
-    trials.push({ index: index++, params: { ...params }, stage, inSample: result.inSample, validation: result.trial, durationMs: Date.now() - start, cacheHit: false });
+    const durationMs = Date.now() - start;
+    trials.push({ index: index++, params: { ...params }, stage, inSample: result.inSample, validation: result.trial, durationMs, cacheHit: false });
+    structuredLog({ level: 'debug', module: 'optimizer', stage: 'trial_completed', operation: 'optimization', durationMs, cacheHit: false, message: signature(input.baseConfig, params, input.axes) });
+    input.options?.progress?.(Math.min(0.95, trials.length / targetMaxTrials));
     return result.trial;
   };
 
@@ -152,9 +168,8 @@ export function runOptimization(input: OptimizationInput): OptimizationResult {
 
   // ---- 敏感度与邻域稳健性 ----
   const testConfig = applyParams(input.baseConfig, bestParams, input.axes);
-  const testMetrics = runPortfolioBacktest({ pairs: input.pairs, series: input.series, config: testConfig, window: testWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
+  const testMetrics = runPortfolioBacktest({ pairs: input.pairs, series: input.series, context, config: testConfig, window: testWindow, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
   const testTrial = trialMetric(testMetrics);
-  const fullMetrics = runPortfolioBacktest({ pairs: input.pairs, series: input.series, config: testConfig, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff }).metrics;
 
   const sensitivity: OptimizationSensitivity = { axes: [] };
   for (const axis of input.axes) {
@@ -189,19 +204,18 @@ export function runOptimization(input: OptimizationInput): OptimizationResult {
       ...recommended,
     });
   }
+  input.options?.progress?.(1);
 
   const warnings: string[] = [];
   if (bestValidation.tradeCount < 10) warnings.push('推荐参数在验证窗交易数过少，样本外结论不可靠');
   if (bestValidation.maxDrawdownPct > 40) warnings.push('验证窗最大回撤偏高');
   if (Math.abs(bestValidation.totalReturnPct) < 0.5) warnings.push('验证窗总收益接近 0，可能无稳定 edge');
   warnings.push(...testMetrics.tradeCount > 0 ? [] : ['测试窗无交易，无法复核']);
-  // 最差折（测试窗作为独立折的保守参照）
-  void testTrial;
-
   const config: OptimizationConfig = {
-    strategyVersion: input.strategyVersion ?? 'lead-lag-portfolio-v1',
+    strategyVersion: input.strategyVersion ?? PORTFOLIO_STRATEGY_VERSION,
     datasetVersion: input.datasetVersion ?? null,
     dataCutoff: input.dataCutoff ?? timeline.at(-1) ?? null,
+    trendConfigVersion: TREND_CONFIG_VERSION,
     seed,
     targetMaxTrials,
     coarseGridSize,
@@ -218,12 +232,16 @@ export function runOptimization(input: OptimizationInput): OptimizationResult {
     best: bestConfig,
     bestInSample,
     bestValidation,
+    // The holdout is evaluated only after validation-selected parameters are
+    // fixed. It is never read by the selection loop or sensitivity analysis.
+    test: testTrial,
     trials,
     sensitivity,
     warnings,
     completedAt: new Date().toISOString(),
     datasetVersion: input.datasetVersion ?? null,
     dataCutoff: input.dataCutoff ?? timeline.at(-1) ?? null,
+    trendConfigVersion: TREND_CONFIG_VERSION,
   };
 }
 
@@ -238,10 +256,8 @@ function lastOf(trials: OptimizationTrial[], params: Record<string, number>, bas
   return [...trials].reverse().find((t) => signature(base, t.params, axes) === key);
 }
 
-function splitWindows(series: BacktestSeries[]): { trainWindow: PortfolioWindow; validationWindow: PortfolioWindow; testWindow: PortfolioWindow; timeline: number[] } {
-  const all = new Set<number>();
-  for (const s of series) for (const b of s.bars) all.add(b.timestamp);
-  const timeline = [...all].sort((a, b) => a - b);
+function splitWindows(timestamps: readonly number[]): { trainWindow: PortfolioWindow; validationWindow: PortfolioWindow; testWindow: PortfolioWindow; timeline: number[] } {
+  const timeline = [...timestamps].sort((a, b) => a - b);
   const n = timeline.length;
   if (n < 60) {
     const last = timeline.at(-1)!;
