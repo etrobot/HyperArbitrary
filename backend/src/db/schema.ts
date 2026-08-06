@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 10;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -325,4 +325,87 @@ export const SCHEMA_SQL = `
     error TEXT
   );
   CREATE INDEX IF NOT EXISTS pipeline_runs_status_idx ON pipeline_runs(status, updated_at DESC);
+
+  -- 历史每日动态配对回测：运行状态与每日 selection 分开持久化，支持查询、审计和恢复。
+  CREATE TABLE IF NOT EXISTS walk_forward_backtest_runs (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'planning',
+    progress REAL NOT NULL DEFAULT 0,
+    request_json TEXT NOT NULL,
+    readiness_json TEXT,
+    excluded_json TEXT NOT NULL DEFAULT '[]',
+    result_json TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    dataset_version TEXT,
+    research_strategy_version TEXT,
+    backtest_strategy_version TEXT,
+    feature_engine_version TEXT,
+    trend_config_version TEXT
+  );
+  CREATE INDEX IF NOT EXISTS walk_forward_backtest_runs_status_idx
+    ON walk_forward_backtest_runs(status, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS daily_market_universes (
+    run_id TEXT NOT NULL REFERENCES walk_forward_backtest_runs(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    decision_time INTEGER NOT NULL,
+    effective_from INTEGER NOT NULL,
+    requested_source TEXT NOT NULL,
+    actual_source TEXT,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    symbols_json TEXT NOT NULL,
+    notional_json TEXT NOT NULL DEFAULT '{}',
+    captured_at INTEGER,
+    age_ms INTEGER,
+    coverage_ratio REAL NOT NULL DEFAULT 0,
+    universe_hash TEXT NOT NULL,
+    fallback_reason TEXT,
+    estimated INTEGER NOT NULL DEFAULT 0,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    warning TEXT,
+    PRIMARY KEY (run_id, decision_time),
+    UNIQUE (run_id, id)
+  );
+  CREATE INDEX IF NOT EXISTS daily_market_universes_time_idx
+    ON daily_market_universes(run_id, decision_time);
+
+  CREATE TABLE IF NOT EXISTS daily_pair_rankings (
+    run_id TEXT NOT NULL REFERENCES walk_forward_backtest_runs(id) ON DELETE CASCADE,
+    decision_time INTEGER NOT NULL,
+    effective_from INTEGER NOT NULL,
+    effective_until INTEGER NOT NULL,
+    selection_id TEXT NOT NULL,
+    market_universe_id TEXT NOT NULL,
+    research_run_id TEXT,
+    status TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    pair_key TEXT NOT NULL,
+    pair_id TEXT NOT NULL,
+    pair_json TEXT NOT NULL,
+    data_cutoff INTEGER,
+    dataset_version TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (run_id, decision_time, rank)
+  );
+  CREATE INDEX IF NOT EXISTS daily_pair_rankings_lookup_idx
+    ON daily_pair_rankings(run_id, decision_time, rank);
+
+  CREATE TABLE IF NOT EXISTS walk_forward_backtest_events (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES walk_forward_backtest_runs(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    decision_time INTEGER,
+    effective_from INTEGER,
+    selection_id TEXT,
+    pair_key TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX IF NOT EXISTS walk_forward_events_lookup_idx
+    ON walk_forward_backtest_events(run_id, created_at);
 `;

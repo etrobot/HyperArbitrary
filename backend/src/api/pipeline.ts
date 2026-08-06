@@ -15,6 +15,10 @@ export function createPipelineRouter(manager: PipelineManager): Router {
     }
   });
 
+  router.get('/runs/latest', (_request, response) => {
+    return response.json(manager.latest());
+  });
+
   router.get('/runs/:id', (request, response) => {
     const run = manager.get(request.params.id ?? '');
     if (!run) return response.status(404).json({ detail: 'pipeline 运行不存在' });

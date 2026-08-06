@@ -108,6 +108,13 @@ export class PipelineRunRepository {
     return row ? view(row) : null;
   }
 
+  latest(): PipelineRunView | null {
+    const row = this.database.db
+      .prepare('SELECT * FROM pipeline_runs ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1')
+      .get() as PipelineRow | undefined;
+    return row ? view(row) : null;
+  }
+
   listActive(): PipelineRunView[] {
     const rows = this.database.db.prepare("SELECT * FROM pipeline_runs WHERE status IN ('queued', 'running') ORDER BY created_at ASC").all() as unknown as PipelineRow[];
     return rows.map(view);

@@ -10,6 +10,7 @@ import {
   DEFAULT_RESEARCH_TTL_MS,
   DEFAULT_SNAPSHOT_TTL_MS,
   HYPERLIQUID_INFO_URL,
+  HYPERLIQUID_MARKET_ARCHIVE_URL,
   MAX_SPREAD_BPS,
   MIN_DAY_NTL_VLM,
   PAPER_EVALUATION_INTERVAL_MS,
@@ -32,6 +33,9 @@ export const config = {
   port: positiveInteger(process.env.PORT, DEFAULT_PORT),
   databasePath: resolve(process.env.DATABASE_PATH ?? 'data/hyperarbitrary.db'),
   hyperliquidInfoUrl: process.env.HYPERLIQUID_INFO_URL ?? HYPERLIQUID_INFO_URL,
+  hyperliquidMarketArchiveUrl: process.env.HYPERLIQUID_MARKET_ARCHIVE_URL ?? HYPERLIQUID_MARKET_ARCHIVE_URL,
+  hyperliquidMarketArchivePath: resolve(process.env.HYPERLIQUID_MARKET_ARCHIVE_PATH ?? 'data/hyperliquid_download-data.7z'),
+  hyperliquidMarketArchiveExtractPath: resolve(process.env.HYPERLIQUID_MARKET_ARCHIVE_EXTRACT_PATH ?? 'data/hyperliquid-market-archive'),
   marketSnapshotTtlMs: positiveInteger(
     process.env.MARKET_SNAPSHOT_TTL_MS,
     DEFAULT_SNAPSHOT_TTL_MS,

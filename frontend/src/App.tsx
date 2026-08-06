@@ -8,7 +8,11 @@ import type {
   PaperEvaluationResult,
   PipelineRunView,
   PortfolioBacktestConfig,
-  PortfolioBacktestResult,
+  WalkForwardBacktestResult,
+  WalkForwardRunView,
+  WalkForwardBacktestRequest,
+  MarketUniverseFallbackPolicy,
+  MarketUniverseMode,
   ResearchConfig,
   ResearchResult,
   RollingFold,
@@ -29,8 +33,14 @@ import {
   fetchMarkets,
   fetchPaper,
   fetchPipelineRun,
+  fetchLatestPipelineRun,
   runPaperEvaluation,
   waitForPipeline,
+  cancelWalkForwardRun,
+  createWalkForwardRun,
+  fetchWalkForwardRun,
+  fetchLatestWalkForwardRun,
+  waitForWalkForward,
 } from './lib/api';
 
 const DEFAULT_BACKTEST_CONFIG: PortfolioBacktestConfig = {
@@ -50,8 +60,22 @@ const STAGE_LABELS: Record<string, string> = {
   snapshot: '固定市场快照', readiness: '检查行情', backfill: '采集行情', verify: '复检行情',
   research: '滚动研究', pair_backtests: '回测候选', portfolio_backtest: '组合回测', ranking: '生成评分榜', completed: '已完成',
 };
+const DAY_MS = 24 * 60 * 60 * 1000;
+const defaultEndDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
+const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - 30 * DAY_MS).toISOString().slice(0, 10);
 
-function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+function errorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/string did not match the expected pattern|does not conform to the required format/i.test(message)) return '日期格式无效，请重新选择日期（YYYY-MM-DD）';
+  return message;
+}
+
+function parseUtcDateInput(value: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return Number.NaN;
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(timestamp)) return Number.NaN;
+  return new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : Number.NaN;
+}
 
 export default function App(): ReactElement {
   const [view, setView] = useState<AppView>('markets');
@@ -60,7 +84,8 @@ export default function App(): ReactElement {
   const [selectedMarket, setSelectedMarket] = useState<MarketRankingItem | null>(null);
   const [research, setResearch] = useState<ResearchResult | null>(null);
   const [selectedPair, setSelectedPair] = useState<PairResearchResult | null>(null);
-  const [backtest, setBacktest] = useState<PortfolioBacktestResult | null>(null);
+  const [backtest, setBacktest] = useState<WalkForwardBacktestResult | null>(null);
+  const [walkForward, setWalkForward] = useState<WalkForwardRunView | null>(null);
   const [pipeline, setPipeline] = useState<PipelineRunView | null>(null);
   const [paper, setPaper] = useState<PaperAccountSnapshot | null>(null);
   const [lastPaperRun, setLastPaperRun] = useState<PaperEvaluationResult | null>(null);
@@ -69,6 +94,13 @@ export default function App(): ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [paperCapital, setPaperCapital] = useState(100_000);
+  const [walkStartDate, setWalkStartDate] = useState(defaultStartDate);
+  const [walkEndDate, setWalkEndDate] = useState(defaultEndDate);
+  const [walkTopPairs, setWalkTopPairs] = useState(5);
+  const [walkUniverseMode, setWalkUniverseMode] = useState<MarketUniverseMode>('candle_notional_24h');
+  const [walkFallbackPolicy, setWalkFallbackPolicy] = useState<MarketUniverseFallbackPolicy>('strict');
+  const walkForwardActive = busy || walkForward?.status === 'queued' || walkForward?.status === 'running';
+  const pipelineActive = pipeline?.status === 'queued' || pipeline?.status === 'running';
 
   const loadMarkets = async () => {
     try { setError(null); setBusy(true); const snapshot = await fetchMarkets(); setMarkets(snapshot); if (!selectedMarket && snapshot.rankings[0]) setSelectedMarket(snapshot.rankings[0]); }
@@ -86,11 +118,15 @@ export default function App(): ReactElement {
     if (!run.result) return;
     setResearch(run.result.research);
     setSelectedPair(run.result.research.pairs[0] ?? null);
-    setBacktest(run.result.portfolioBacktest);
+  };
+
+  const applyWalkForward = (run: WalkForwardRunView) => {
+    setWalkForward(run);
+    if (run.result) setBacktest(run.result);
   };
 
   const startPipeline = async () => {
-    if (!markets?.rankings.length || busy) return;
+    if (!markets?.rankings.length || busy || pipelineActive) return;
     setView('research'); setError(null); setBusy(true); setPipeline(null);
     try {
       const created = await createPipelineRun({
@@ -114,28 +150,79 @@ export default function App(): ReactElement {
 
   useEffect(() => {
     const savedId = localStorage.getItem('hyperarbitrary.pipelineRunId');
-    if (!savedId || busy) return;
     void (async () => {
       try {
-        const initial = await fetchPipelineRun(savedId);
+        const initial = savedId ? await fetchPipelineRun(savedId) : await fetchLatestPipelineRun();
+        if (!initial) return;
+        setView('research');
         applyPipelineResult(initial);
         if (['queued', 'running'].includes(initial.status)) {
           setBusy(true);
-          const final = await waitForPipeline(savedId, applyPipelineResult);
+          const final = await waitForPipeline(initial.id, applyPipelineResult);
           applyPipelineResult(final);
           if (final.status === 'failed' || final.status === 'cancelled') setError(final.error ?? `pipeline ${final.status}`);
         }
-        localStorage.removeItem('hyperarbitrary.pipelineRunId');
+        if (savedId) localStorage.removeItem('hyperarbitrary.pipelineRunId');
+      } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
+    })();
+  }, []);
+
+  useEffect(() => {
+    const savedId = localStorage.getItem('hyperarbitrary.walkForwardRunId');
+    void (async () => {
+      try {
+        const initial = savedId ? await fetchWalkForwardRun(savedId) : await fetchLatestWalkForwardRun();
+        if (!initial || (!savedId && !['queued', 'running'].includes(initial.status))) return;
+        applyWalkForward(initial);
+        if (['queued', 'running'].includes(initial.status)) {
+          setView('backtest'); setBusy(true);
+          const runId = savedId ?? initial.id;
+          const final = await waitForWalkForward(runId, applyWalkForward);
+          applyWalkForward(final);
+          if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `walk-forward ${final.status}`);
+        }
+        localStorage.removeItem('hyperarbitrary.walkForwardRunId');
       } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
     })();
   }, []);
 
   const stopPipeline = async () => {
-    if (!pipeline || !busy) return;
+    if (!pipeline || !pipelineActive) return;
     try { applyPipelineResult(await cancelPipelineRun(pipeline.id)); } catch (caught) { setError(errorMessage(caught)); }
     setBusy(false);
   };
-  const openBacktest = (pairItem: PairResearchResult) => { setSelectedPair(pairItem); setView('backtest'); };
+  const inspectPair = (pairItem: PairResearchResult) => { setSelectedPair(pairItem); setView('research'); };
+
+  const startWalkForward = async () => {
+    if (walkForwardActive) return;
+    const startTime = parseUtcDateInput(walkStartDate);
+    const endDateStart = parseUtcDateInput(walkEndDate);
+    const endTime = Number.isFinite(endDateStart) ? endDateStart + DAY_MS : Number.NaN;
+    if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) { setError('请选择有效的 UTC 回测日期区间'); return; }
+    setView('backtest'); setError(null); setBusy(true); setBacktest(null); setWalkForward(null);
+    const request: WalkForwardBacktestRequest = { startTime, endTime, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: walkTopPairs, marketUniverseMode: walkUniverseMode, fallbackPolicy: walkFallbackPolicy, researchConfig, rollingOptions: { folds: 3, trend: true }, backtestConfig, backfill: true };
+    try {
+      const created = await createWalkForwardRun(request);
+      localStorage.setItem('hyperarbitrary.walkForwardRunId', created.id);
+      const initial = await fetchWalkForwardRun(created.id);
+      applyWalkForward(initial);
+      const final = await waitForWalkForward(created.id, applyWalkForward);
+      applyWalkForward(final);
+      if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `walk-forward ${final.status}`);
+      localStorage.removeItem('hyperarbitrary.walkForwardRunId');
+    } catch (caught) { setError(errorMessage(caught)); }
+    finally { setBusy(false); }
+  };
+
+  const stopWalkForward = async () => {
+    if (!walkForward || !walkForwardActive) return;
+    const runId = walkForward.id;
+    try {
+      await cancelWalkForwardRun(runId);
+      applyWalkForward(await fetchWalkForwardRun(runId));
+    } catch (caught) { setError(errorMessage(caught)); }
+    setBusy(false);
+  };
 
   const handleCreatePaperAccount = async (initialCapital: number) => {
     try { setError(null); setBusy(true); setPaper(await createPaperAccount(initialCapital)); setLastPaperRun(null); }
@@ -150,8 +237,8 @@ export default function App(): ReactElement {
     catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
   };
 
-  const pipelineButtonLabel = busy && pipeline ? `${STAGE_LABELS[pipeline.stage] ?? '执行中'} ${Math.round(pipeline.progress * 100)}%` : 'RUN PIPELINE';
-  const renderPipelineStatus = () => pipeline ? <div className="flex items-center gap-2 px-3 py-2 border border-primary/25 bg-primary/5 rounded-lg text-[11px] font-mono text-muted"><span className="text-primary">{STAGE_LABELS[pipeline.stage] ?? pipeline.stage}</span><b className="text-ink">{Math.round(pipeline.progress * 100)}%</b><span>{pipeline.symbols.length} symbols · ready {pipeline.readiness?.symbols.filter((item) => item.enoughBars && item.fresh).length ?? '—'}</span>{busy && <button className="ml-auto inline-flex items-center gap-1 text-button" onClick={() => void stopPipeline()}><X size={12} /> CANCEL</button>}</div> : null;
+  const pipelineButtonLabel = pipelineActive && pipeline ? `${STAGE_LABELS[pipeline.stage] ?? '执行中'} ${Math.round(pipeline.progress * 100)}%` : 'RUN PIPELINE';
+  const renderPipelineStatus = () => pipeline ? <div className="flex items-center gap-2 px-3 py-2 border border-primary/25 bg-primary/5 rounded-lg text-[11px] font-mono text-muted"><span className="text-primary">{STAGE_LABELS[pipeline.stage] ?? pipeline.stage}</span><b className="text-ink">{Math.round(pipeline.progress * 100)}%</b><span>{pipeline.symbols.length} symbols · ready {pipeline.readiness?.symbols.filter((item) => item.enoughBars && item.fresh).length ?? '—'}</span>{pipelineActive && <button className="ml-auto inline-flex items-center gap-1 text-button" onClick={() => void stopPipeline()}><X size={12} /> CANCEL</button>}</div> : null;
   const renderReadiness = () => {
     const rows = pipeline?.readiness?.symbols ?? [];
     if (!rows.length) return null;
@@ -161,7 +248,7 @@ export default function App(): ReactElement {
 
   const renderHeader = () => {
     if (view === 'markets' || view === 'research') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><div className="flex items-center justify-end gap-4 min-w-0 max-[820px]:gap-2.5">{markets && <><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Layers3 size={13} className="text-muted-soft" /> UNIVERSE <b className="text-ink font-semibold">{markets.universeCount}</b></span><span className="inline-flex items-center gap-1.5 text-primary font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><ShieldCheck size={13} /> TOP VOLUME <b className="font-semibold">{markets.eligibleCount}</b></span><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap max-[820px]:hidden"><ArrowUpRight size={13} className="text-muted-soft" /> TOP 50 NOTIONAL <b className="text-ink font-semibold">{money(markets.rankings.reduce((sum, row) => sum + row.dayNtlVlm, 0), 1, true)}</b></span></>}</div><button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active disabled:opacity-45" onClick={() => void startPipeline()} disabled={!markets || busy}><Zap size={15} /> {busy ? pipelineButtonLabel : 'RUN PIPELINE'}</button></div>;
-    if (view === 'backtest') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><BarChart3 size={13} className="text-muted-soft" /> SELECTED PAIR <b className="text-ink font-semibold">{selectedPair ? `${selectedPair.leader} → ${selectedPair.follower}` : '—'}</b></span><button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active disabled:opacity-45" onClick={() => void startPipeline()} disabled={!markets || busy}><Zap size={15} /> {busy ? pipelineButtonLabel : 'RUN PIPELINE'}</button></div>;
+    if (view === 'backtest') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><BarChart3 size={13} className="text-muted-soft" /> DAILY WALK-FORWARD <b className="text-ink font-semibold">{walkForward ? `${Math.round(walkForward.progress * 100)}%` : 'READY'}</b></span><button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active disabled:opacity-45" onClick={() => void startWalkForward()} disabled={walkForwardActive}><Zap size={15} /> {walkForwardActive ? `RUNNING ${Math.round((walkForward?.progress ?? 0) * 100)}%` : 'START DAILY BACKTEST'}</button></div>;
     if (view === 'paper') { const account = paper?.account ?? null; return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Play size={13} className="text-muted-soft" /> SCHEDULER <b className="text-ink font-semibold">{paper?.schedulerEnabled ? 'ON' : 'OFF'}</b></span>{account ? <button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleEvaluatePaper()} disabled={busy}><Play size={15} /> {busy ? 'EVALUATING…' : 'RUN EVALUATION'}</button> : <label className="inline-flex items-center gap-1 px-2 border border-hairline bg-surface-card text-muted text-[11px] font-mono rounded-lg"><span>$</span><input type="number" min={1000} step={1000} value={paperCapital} onChange={(event) => setPaperCapital(Number(event.target.value))} className="w-20 border-0 outline-0 bg-transparent text-ink text-[11px] font-mono" /><button className="inline-flex items-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleCreatePaperAccount(paperCapital)} disabled={busy}><Wallet size={15} /> CREATE ACCOUNT</button></label>}</div>; }
     return null;
   };
@@ -169,19 +256,19 @@ export default function App(): ReactElement {
   const renderResearch = () => {
     const folds: RollingFold[] = research && 'folds' in research ? (research as ResearchResult & { folds: RollingFold[] }).folds : [];
     return <div className="p-2 min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col min-[1120px]:overflow-hidden">
-      <section className="flex items-center justify-between gap-5 mt-4 px-4 py-3 border border-hairline bg-surface-card rounded-lg min-[1120px]:mt-1 max-[820px]:flex-col max-[820px]:items-start"><div className="flex items-center gap-3.5 flex-wrap"><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">SCAN SETTINGS</span><label className="text-muted text-[11px] font-mono">LOOKBACK <input type="number" value={researchConfig.lookbackBars} min={240} max={2000} onChange={(event) => setResearchConfig({ ...researchConfig, lookbackBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono">MAX LAG <input type="number" value={researchConfig.maxLagBars} min={1} max={24} onChange={(event) => setResearchConfig({ ...researchConfig, maxLagBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /> h</label><label className="text-muted text-[11px] font-mono">FDR Q <input type="number" value={researchConfig.fdrQ} min={0.01} max={1} step={0.01} onChange={(event) => setResearchConfig({ ...researchConfig, fdrQ: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono">PERMUTATIONS <input type="number" value={researchConfig.permutations} min={0} max={1000} step={50} onChange={(event) => setResearchConfig({ ...researchConfig, permutations: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label></div><p className="m-0 text-muted-soft text-[11px]">Top 50 snapshot locked per run · {markets?.eligibleCount ?? '—'} markets</p></section>
+      <section className="flex items-center justify-between gap-5 mt-4 px-4 py-3 border border-hairline bg-surface-card rounded-lg min-[1120px]:mt-1 max-[820px]:flex-col max-[820px]:items-start"><div className="flex items-center gap-3.5 flex-wrap"><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">SCAN SETTINGS</span><label className="text-muted text-[11px] font-mono whitespace-nowrap">LOOKBACK <input type="number" value={researchConfig.lookbackBars} min={240} max={2000} onChange={(event) => setResearchConfig({ ...researchConfig, lookbackBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">MAX LAG <input type="number" value={researchConfig.maxLagBars} min={1} max={24} onChange={(event) => setResearchConfig({ ...researchConfig, maxLagBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /> h</label><label className="text-muted text-[11px] font-mono whitespace-nowrap">FDR Q <input type="number" value={researchConfig.fdrQ} min={0.01} max={1} step={0.01} onChange={(event) => setResearchConfig({ ...researchConfig, fdrQ: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">PERMUTATIONS <input type="number" value={researchConfig.permutations} min={0} max={1000} step={50} onChange={(event) => setResearchConfig({ ...researchConfig, permutations: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label></div><p className="m-0 text-muted-soft text-[11px]">Top 50 snapshot locked per run · {markets?.eligibleCount ?? '—'} markets</p></section>
       {renderPipelineStatus()}
       {renderReadiness()}
       <section className="grid grid-cols-5 gap-2.5 pt-2.5 max-[520px]:grid-cols-2"><div className="metric-card"><small>HYPOTHESES TESTED</small><strong>{research?.summary.hypothesisCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>FDR PASSED</small><strong className="text-accent-emerald">{research?.summary.fdrPassedCount ?? '—'}</strong><span>q ≤ {research?.config.fdrQ ?? researchConfig.fdrQ}</span></div><div className="metric-card"><small>PERMUTATION PASSED</small><strong>{research?.summary.permutationPassedCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>STABLE CANDIDATES</small><strong>{research?.pairs.length ?? '—'}</strong><span>after fold filter</span></div><div className="metric-card"><small>EXCLUDED SYMBOLS</small><strong>{pipeline?.excludedSymbols.length ?? '—'}</strong><span>readiness</span></div></section>
       {folds.length > 0 && <section className="mt-2.5 p-3 border border-hairline bg-surface-card rounded-lg overflow-x-auto"><div className="text-primary text-[11px] font-mono tracking-[.15em] mb-2">FOLD FUNNEL</div><table className="data-table min-w-[620px]"><thead><tr><th>FOLD</th><th>HYPOTHESES</th><th>FDR</th><th>PERMUTATION</th><th>VALIDATED CANDIDATES</th></tr></thead><tbody>{folds.map((fold) => <tr key={fold.foldIndex}><td>{fold.foldIndex + 1}</td><td>{fold.hypothesisCount}</td><td>{fold.fdrPassedCount}</td><td>{fold.permutationPassedCount}</td><td>{fold.candidates}</td></tr>)}</tbody></table></section>}
       {pipeline?.result?.portfolioBacktest && <section className="mt-2.5 p-3 border border-accent-blue/25 bg-surface-card rounded-lg overflow-x-auto"><div className="flex items-center justify-between mb-2"><span className="text-accent-blue text-[11px] font-mono tracking-[.15em]">PORTFOLIO BACKTEST</span><span className="text-muted-soft text-[10px] font-mono">组合 Sharpe，不是单配对 Sharpe · {pipeline.result.portfolioBacktest.datasetVersion ?? 'incomplete dataset'}</span></div><div className="flex flex-wrap gap-4 text-[11px] font-mono text-muted"><span>return <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.totalReturnPct.toFixed(2)}%</b></span><span>Sharpe <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.sharpe?.toFixed(2) ?? '—'}</b></span><span>drawdown <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.maxDrawdownPct.toFixed(2)}%</b></span><span>trades <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.tradeCount}</b></span></div><table className="data-table min-w-[560px] mt-2"><thead><tr><th className="align-left">PAIR CONTRIBUTION</th><th>TRADES</th><th>PNL</th><th>RETURN</th></tr></thead><tbody>{pipeline.result.portfolioBacktest.pairContributions.map((item) => <tr key={item.pairId}><td className="align-left font-mono">{item.pairId}</td><td>{item.tradeCount}</td><td>{item.pnl.toFixed(2)}</td><td>{item.returnPct.toFixed(2)}%</td></tr>)}</tbody></table></section>}
-      <div className="grid grid-cols-[minmax(0,1fr)_330px] gap-3 mt-2.5 min-[1120px]:flex-1 min-[1120px]:min-h-0 max-[1120px]:grid-cols-1"><section className="border border-hairline bg-surface-card rounded-xl min-w-0 overflow-hidden"><div className="flex items-center justify-between gap-4 px-4 py-3 border-b border-hairline"><div><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">PAIR RANKING</span><h2 className="mt-1 text-primary text-sm font-bold">Research score + backtest diagnostics</h2></div><span className="text-muted-soft text-[11px] font-mono">{research ? `${research.datasetVersion ?? 'incomplete dataset'} · cutoff ${research.dataCutoff ? new Date(research.dataCutoff).toISOString() : '—'}` : 'run a pipeline to populate'}</span></div>{research && <PairRankingTable pairs={research.pairs} ranking={pipeline?.result?.ranking ?? null} selected={selectedPair?.pairId ?? null} onSelect={setSelectedPair} onBacktest={openBacktest} />}</section><PairDetailPanel pair={selectedPair} onClose={() => setSelectedPair(null)} onBacktest={openBacktest} /></div>
+      <div className="grid grid-cols-[minmax(0,1fr)_330px] gap-3 mt-2.5 min-[1120px]:flex-1 min-[1120px]:min-h-0 max-[1120px]:grid-cols-1"><section className="border border-hairline bg-surface-card rounded-xl min-w-0 overflow-hidden"><div className="flex items-center justify-between gap-4 px-4 py-3 border-b border-hairline"><div><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">PAIR RANKING</span><h2 className="mt-1 text-primary text-sm font-bold">Research score + pair diagnostics</h2></div><span className="text-muted-soft text-[11px] font-mono">{research ? `${research.datasetVersion ?? 'incomplete dataset'} · cutoff ${research.dataCutoff ? new Date(research.dataCutoff).toISOString() : '—'}` : 'run a pipeline to populate'}</span></div>{research && <PairRankingTable pairs={research.pairs} ranking={pipeline?.result?.ranking ?? null} selected={selectedPair?.pairId ?? null} onSelect={setSelectedPair} onInspect={inspectPair} />}</section><PairDetailPanel pair={selectedPair} onClose={() => setSelectedPair(null)} onInspect={inspectPair} /></div>
     </div>;
   };
 
   const renderView = () => {
     if (view === 'markets') return <MarketsPage snapshot={markets} selected={selectedMarket?.symbol ?? null} onSelect={setSelectedMarket} onClearSelection={() => setSelectedMarket(null)} />;
-    if (view === 'backtest') return <BacktestPage pair={selectedPair} result={backtest} config={backtestConfig} onConfigChange={setBacktestConfig} />;
+    if (view === 'backtest') return <BacktestPage result={backtest} run={walkForward} config={backtestConfig} researchConfig={researchConfig} onConfigChange={setBacktestConfig} onResearchConfigChange={setResearchConfig} startDate={walkStartDate} endDate={walkEndDate} topPairsPerDay={walkTopPairs} marketUniverseMode={walkUniverseMode} fallbackPolicy={walkFallbackPolicy} onStart={startWalkForward} onCancel={() => void stopWalkForward()} onStartDateChange={setWalkStartDate} onEndDateChange={setWalkEndDate} onTopPairsChange={setWalkTopPairs} onUniverseModeChange={setWalkUniverseMode} onFallbackPolicyChange={setWalkFallbackPolicy} busy={walkForwardActive} />;
     if (view === 'paper') return <PaperPage snapshot={paper} lastRun={lastPaperRun} busy={busy} onCreate={(capital) => void handleCreatePaperAccount(capital)} onEvaluate={() => void handleEvaluatePaper()} onClosePosition={(key) => void handleClosePaperPosition(key)} />;
     return renderResearch();
   };

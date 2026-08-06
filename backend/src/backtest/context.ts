@@ -52,7 +52,7 @@ export function buildBacktestContext(input: {
   const cutoff = input.dataCutoff ?? Number.POSITIVE_INFINITY;
   const normalizedInputSeries = input.series.map((series) => ({
     ...series,
-    bars: series.bars.filter((bar) => bar.timestamp < cutoff && bar.closeTimestamp < cutoff),
+    bars: series.bars.filter((bar) => bar.timestamp < cutoff && bar.closeTimestamp <= cutoff),
     funding: (series.funding ?? []).filter((row) => row.timestamp < cutoff),
   }));
   const seriesBySymbol = new Map<string, BacktestSeries>();

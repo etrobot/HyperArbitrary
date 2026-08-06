@@ -11,8 +11,11 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
  *
  * - 1 -> 2：历史 / 研究表
  * - 2 -> 3：模拟交易账本（paper_*）
+ * - 7 -> 8：历史每日动态配对回测（walk_forward_*）
+ * - 8 -> 9：每日市场池来源降级与审计字段
+ * - 9 -> 10：动态回测实时行情门槛与排除标识
  */
-const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6]);
+const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
 export class DatabaseClient {
   readonly db: DatabaseSync;
@@ -47,6 +50,9 @@ export class DatabaseClient {
     if (current < 4) this.migrateTo4();
     if (current < 6) this.migrateTo6();
     if (current < 7) this.migrateTo7();
+    if (current < 8) this.migrateTo8();
+    if (current < 9) this.migrateTo9();
+    if (current < 10) this.migrateTo10();
 
     let version = current;
     while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
@@ -123,6 +129,46 @@ export class DatabaseClient {
       );
       CREATE INDEX IF NOT EXISTS pipeline_runs_status_idx ON pipeline_runs(status, updated_at DESC);
     `);
+  }
+
+  /** v7 -> v8：SCHEMA_SQL 已负责建表，这个迁移保留明确的版本边界。 */
+  private migrateTo8(): void {
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS walk_forward_backtest_runs_status_idx
+        ON walk_forward_backtest_runs(status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS daily_market_universes_time_idx
+        ON daily_market_universes(run_id, decision_time);
+      CREATE INDEX IF NOT EXISTS daily_pair_rankings_lookup_idx
+        ON daily_pair_rankings(run_id, decision_time, rank);
+      CREATE INDEX IF NOT EXISTS walk_forward_events_lookup_idx
+        ON walk_forward_backtest_events(run_id, created_at);
+    `);
+  }
+
+  /** v8 -> v9：记录 requested/actual source，区分降级、估算和 invalid。 */
+  private migrateTo9(): void {
+    const columns = new Set(
+      (this.db.prepare('PRAGMA table_info(daily_market_universes)').all() as Array<{ name: string }>)
+        .map((column) => column.name),
+    );
+    const add = (name: string, definition: string): void => {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE daily_market_universes ADD COLUMN ${name} ${definition}`);
+    };
+    add('requested_source', "TEXT NOT NULL DEFAULT 'candle_notional_24h'");
+    add('actual_source', 'TEXT');
+    add('fallback_reason', 'TEXT');
+    add('estimated', 'INTEGER NOT NULL DEFAULT 0');
+    add('warnings_json', "TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  /** v9 -> v10：动态回测在回补期间展示行情门槛与被排除的市场。 */
+  private migrateTo10(): void {
+    const columns = new Set(
+      (this.db.prepare('PRAGMA table_info(walk_forward_backtest_runs)').all() as Array<{ name: string }>)
+        .map((column) => column.name),
+    );
+    if (!columns.has('readiness_json')) this.db.exec('ALTER TABLE walk_forward_backtest_runs ADD COLUMN readiness_json TEXT');
+    if (!columns.has('excluded_json')) this.db.exec("ALTER TABLE walk_forward_backtest_runs ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '[]'");
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

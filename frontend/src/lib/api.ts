@@ -10,6 +10,9 @@ import type {
   PairResearchResult,
   PortfolioBacktestConfig,
   PortfolioBacktestResult,
+  WalkForwardBacktestRequest,
+  WalkForwardRunView,
+  WalkForwardBacktestResult,
   PipelineRunRequest,
   PipelineRunView,
 } from '../../../shared/types';
@@ -57,7 +60,33 @@ export const runBacktest = async (pair: PairResearchResult, config: Partial<Port
 };
 export const createPipelineRun = (input: PipelineRunRequest) => request<{ id: string; status: string }>('/pipeline/runs', { method: 'POST', body: JSON.stringify(input) });
 export const fetchPipelineRun = (id: string) => request<PipelineRunView>(`/pipeline/runs/${id}`);
+export const fetchLatestPipelineRun = () => request<PipelineRunView | null>('/pipeline/runs/latest');
 export const cancelPipelineRun = (id: string) => request<PipelineRunView>(`/pipeline/runs/${id}/cancel`, { method: 'POST' });
+
+export const createWalkForwardRun = (input: WalkForwardBacktestRequest) => request<{ id: string; status: string }>('/walk-forward-backtest/runs', { method: 'POST', body: JSON.stringify(input) });
+export const fetchWalkForwardRun = (id: string) => request<WalkForwardRunView>(`/walk-forward-backtest/runs/${id}`);
+export const fetchLatestWalkForwardRun = () => request<WalkForwardRunView | null>('/walk-forward-backtest/runs/latest');
+export const cancelWalkForwardRun = (id: string) => request<{ id: string; status: string }>(`/walk-forward-backtest/runs/${id}/cancel`, { method: 'POST' });
+export const fetchWalkForwardSelections = (id: string) => request<WalkForwardBacktestResult['selections']>(`/walk-forward-backtest/runs/${id}/selections`);
+
+export async function waitForWalkForward(
+  id: string,
+  onUpdate: (run: WalkForwardRunView) => void,
+): Promise<WalkForwardRunView> {
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const run = await fetchWalkForwardRun(id);
+      failures = 0;
+      onUpdate(run);
+      if (['completed', 'partial_failed', 'failed', 'cancelled'].includes(run.status)) return run;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 6) throw error;
+    }
+  }
+}
 
 export async function waitForPipeline(
   id: string,

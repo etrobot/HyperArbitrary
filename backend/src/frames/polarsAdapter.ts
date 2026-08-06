@@ -46,9 +46,8 @@ export function buildWideMarketColumns(input: {
   const candleSymbols: string[] = []; const candleTimestamps: number[] = []; const candleCloses: number[] = [];
   const candleKeys = new Set<string>();
   for (const row of input.candles) {
-    // Both the query window and dataCutoff are half-open boundaries. A bar
-    // whose close lands exactly on the boundary is not part of the observed
-    // dataset yet.
+    // The close timestamp is treated as an exclusive observation boundary:
+    // an exact-boundary bar may still be in formation in the upstream feed.
     if (row.timestamp < start || row.timestamp >= end || row.closeTimestamp >= closeEnd) continue;
     const key = `${row.symbol}\u0000${row.timestamp}`;
     if (candleKeys.has(key)) throw new Error(`candles 存在重复时间点: ${row.symbol}@${row.timestamp}`);

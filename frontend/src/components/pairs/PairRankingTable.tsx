@@ -7,15 +7,15 @@ interface Props {
   ranking?: PipelineRankingRow[] | null;
   selected: string | null;
   onSelect: (pair: PairResearchResult) => void;
-  onBacktest: (pair: PairResearchResult) => void;
+  onInspect: (pair: PairResearchResult) => void;
 }
 
-export function PairRankingTable({ pairs, ranking, selected, onSelect, onBacktest }: Props) {
+export function PairRankingTable({ pairs, ranking, selected, onSelect, onInspect }: Props) {
   const byId = new Map((ranking ?? []).map((row) => [row.pairId, row]));
   const hasBacktest = ranking !== null && ranking !== undefined;
   return <div className="overflow-x-auto">
     <table className="data-table min-w-[1250px]">
-      <thead><tr><th className="align-left">#</th><th className="align-left">LEAD → LAG PAIR</th><th>RELATION</th><th>LAG</th><th>LAG EDGE</th><th>VALIDATION</th><th>FDR Q</th><th>RESEARCH SCORE</th>{hasBacktest && <><th>BACKTEST</th><th>RETURN</th><th>SHARPE</th><th>DRAWDOWN</th><th>WIN RATE</th><th>TRADES</th><th>COSTS</th></>}<th /></tr></thead>
+      <thead><tr><th className="align-left">#</th><th className="align-left">LEAD → LAG PAIR</th><th>RELATION</th><th>LAG</th><th>LAG EDGE</th><th>VALIDATION</th><th>FDR Q</th><th>RESEARCH SCORE</th>{hasBacktest && <><th>DIAGNOSTIC</th><th>RETURN</th><th>SHARPE</th><th>DRAWDOWN</th><th>WIN RATE</th><th>TRADES</th><th>COSTS</th></>}<th /></tr></thead>
       <tbody>{pairs.map((pair, index) => {
         const row = byId.get(pair.pairId);
         return <tr key={pair.pairId} className={`cursor-pointer transition-colors duration-150 hover:bg-primary/4 ${selected === pair.pairId ? 'bg-primary/4 shadow-[inset_2px_0_var(--color-primary)]' : ''}`} onClick={() => onSelect(pair)}>
@@ -25,7 +25,7 @@ export function PairRankingTable({ pairs, ranking, selected, onSelect, onBacktes
           <td className="mono">{pair.lagBars}h</td><td className={`mono ${tone(pair.lagEdge)}`}>{percent(pair.lagEdge * 100, 1, true)}</td><td className="mono">{percent(pair.validationDirectionalAccuracy * 100, 0)}</td><td className="mono muted-number">{number(pair.fdrQValue, 3)}</td>
           <td><span className={`inline-flex items-center px-1.5 py-0.5 border text-[11px] font-mono rounded ${pair.score >= 60 ? 'border-accent-emerald/30 text-accent-emerald bg-accent-emerald/8' : 'border-hairline text-muted'}`}>{number(pair.score, 1)}</span></td>
           {hasBacktest && <><td className="mono text-[10px]">{row?.backtestStatus ?? 'skipped'}{row?.error ? <small className="block max-w-[170px] text-accent-rose truncate" title={row.error}>{row.error}</small> : null}</td><td className="mono">{row?.totalReturnPct == null ? '—' : percent(row.totalReturnPct, 2)}</td><td className="mono">{row?.sharpe == null ? '—' : number(row.sharpe, 2)}</td><td className="mono">{row?.maxDrawdownPct == null ? '—' : percent(row.maxDrawdownPct, 2)}</td><td className="mono">{row?.winRate == null ? '—' : percent(row.winRate * 100, 1)}</td><td className="mono">{row?.tradeCount ?? '—'}</td><td className="mono">{row?.totalCosts == null ? '—' : number(row.totalCosts, 2)}</td></>}
-          <td><div className="flex items-center gap-1.5"><button className="text-button" onClick={(event) => { event.stopPropagation(); onBacktest(pair); }}>BACKTEST</button><ChevronRight size={15} className="text-muted-soft" /></div></td>
+          <td><div className="flex items-center gap-1.5"><button className="text-button" onClick={(event) => { event.stopPropagation(); onInspect(pair); }}>INSPECT</button><ChevronRight size={15} className="text-muted-soft" /></div></td>
         </tr>;
       })}</tbody>
     </table>

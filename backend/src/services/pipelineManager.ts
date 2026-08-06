@@ -89,6 +89,10 @@ export class PipelineManager {
     return this.repository.get(id);
   }
 
+  latest(): PipelineRunView | null {
+    return this.repository.latest();
+  }
+
   cancel(id: string): boolean {
     const run = this.repository.get(id);
     if (!run || !['queued', 'running'].includes(run.status)) return false;

@@ -97,6 +97,24 @@ test('读取旧库 funding 时归一到 candle 的 UTC 小时桶', () => {
   }
 });
 
+test('读取旧库中同一小时的毫秒抖动 funding 时合并而不使任务失败', () => {
+  const now = alignedNow();
+  const { database, repository } = setup(now);
+  try {
+    const timestamp = now - HOUR;
+    database.db.prepare('INSERT INTO funding_rates (symbol, timestamp, funding_rate) VALUES (?, ?, ?)').run('DUP', timestamp, 0.0001);
+    database.db.prepare('INSERT INTO funding_rates (symbol, timestamp, funding_rate) VALUES (?, ?, ?)').run('DUP', timestamp + 73, 0.0003);
+    const funding = repository.funding('DUP', now - 2 * HOUR, now);
+    assert.equal(funding.length, 1);
+    assert.equal(funding[0]?.symbol, 'DUP');
+    assert.equal(funding[0]?.timestamp, timestamp);
+    assert.ok(Math.abs((funding[0]?.fundingRate ?? 0) - 0.0002) < 1e-12);
+    assert.equal(repository.countFunding('DUP', now - 2 * HOUR, now), 1);
+  } finally {
+    database.close();
+  }
+});
+
 test('窗口已覆盖时重复执行不再请求（幂等）', async () => {
   const now = alignedNow();
   const { database, repository, client, ingest } = setup(now);

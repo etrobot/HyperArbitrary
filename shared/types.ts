@@ -580,6 +580,11 @@ export interface PortfolioTrade {
   returnPct: number;
   heldBars: number;
   lagBars: number;
+  /** 动态每日排行回测的审计归因；静态回测为空。 */
+  selectionId?: string;
+  selectionDecisionTime?: number;
+  selectionRank?: number;
+  researchRunId?: string | null;
 }
 
 export interface PortfolioMetrics {
@@ -681,6 +686,156 @@ export interface PortfolioBacktestResult {
   trendConfigVersion?: string;
   /** UI-only task metadata; it does not affect backtest calculations. */
   cacheHit?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 历史每日动态配对选择回测
+// ---------------------------------------------------------------------------
+
+export type MarketUniverseMode = 'official_asset_ctx_archive' | 'recorded_snapshot' | 'candle_notional_24h' | 'current_top50';
+export type MarketUniverseFallbackPolicy = 'strict' | 'best_available';
+export type MarketUniverseStatus = 'ready' | 'degraded' | 'unavailable' | 'invalid';
+export type DailySelectionStatus = 'ready' | 'empty' | 'unavailable' | 'failed';
+export type WalkForwardStatus = 'queued' | 'running' | 'completed' | 'partial_failed' | 'failed' | 'cancelled';
+export type WalkForwardStage =
+  | 'planning'
+  | 'data_readiness'
+  | 'universe_build'
+  | 'daily_research'
+  | 'selection_schedule'
+  | 'portfolio_backtest'
+  | 'reporting'
+  | 'completed';
+
+export interface HistoricalPairSelection {
+  selectionId: string;
+  pairKey: string;
+  pairId: string;
+  decisionTime: number;
+  effectiveFrom: number;
+  effectiveUntil: number;
+  rank: number;
+  pair: PairResearchResult;
+  researchRunId: string | null;
+  marketUniverseId: string;
+}
+
+export interface DailyPairSelectionSnapshot {
+  decisionTime: number;
+  effectiveFrom: number;
+  effectiveUntil: number;
+  marketUniverseId: string;
+  researchRunId: string | null;
+  status: DailySelectionStatus;
+  pairs: HistoricalPairSelection[];
+  warnings: string[];
+  requestedSymbolCount?: number;
+  readySymbolCount?: number;
+  excludedSymbolCount?: number;
+  dataCutoff?: number | null;
+  datasetVersion?: string | null;
+}
+
+export interface DailyMarketUniverseSnapshot {
+  id: string;
+  runId: string;
+  decisionTime: number;
+  effectiveFrom: number;
+  /** 请求的来源与最终实际来源分开保存，避免降级后丢失数据口径。 */
+  requestedSource: MarketUniverseMode;
+  actualSource: MarketUniverseMode | null;
+  source: MarketUniverseMode;
+  symbols: string[];
+  estimatedNotionalBySymbol: Record<string, number>;
+  capturedAt: number | null;
+  ageMs: number | null;
+  coverageRatio: number;
+  hash: string;
+  status: MarketUniverseStatus;
+  fallbackReason: string | null;
+  estimated: boolean;
+  warnings: string[];
+  warning?: string;
+}
+
+/** 每个决策日的可复现市场池审计记录。 */
+export interface HistoricalMarketUniverseAudit {
+  decisionTime: number;
+  requestedSource: MarketUniverseMode;
+  actualSource: MarketUniverseMode | null;
+  status: MarketUniverseStatus;
+  sourceTimestamp: number | null;
+  sourceAgeMs: number | null;
+  fallbackReason: string | null;
+  candidateSymbolCount: number;
+  rankedSymbolCount: number;
+  coverageRatio: number;
+  top50Hash: string | null;
+  warnings: string[];
+}
+
+export interface WalkForwardBacktestRequest {
+  startTime: number;
+  endTime: number;
+  decisionTimeUtcHour: 0;
+  rebalanceEveryDays: 1;
+  topPairsPerDay: number;
+  marketUniverseMode: MarketUniverseMode;
+  fallbackPolicy: MarketUniverseFallbackPolicy;
+  maxArchiveAgeMs?: number;
+  maxSnapshotAgeMs?: number;
+  researchConfig?: Partial<ResearchConfig>;
+  rollingOptions?: {
+    folds?: number;
+    validationRatio?: number;
+    rollStepBars?: number;
+    minFoldsRatio?: number;
+    trend?: boolean;
+    seed?: number;
+  };
+  backtestConfig?: Partial<PortfolioBacktestConfig>;
+  backfill?: boolean;
+}
+
+export interface WalkForwardDailySelectionStats {
+  requestedDays: number;
+  readyDays: number;
+  emptyDays: number;
+  unavailableDays: number;
+  failedDays: number;
+  uniquePairs: number;
+  turnover: number;
+}
+
+export interface WalkForwardBacktestResult extends PortfolioBacktestResult {
+  selections: DailyPairSelectionSnapshot[];
+  universes: DailyMarketUniverseSnapshot[];
+  dailySelectionStats: WalkForwardDailySelectionStats;
+  survivorBias: boolean;
+  marketUniverseMode: MarketUniverseMode;
+  skipReasons: Record<string, number>;
+  researchStrategyVersion: string;
+  backtestStrategyVersion: string;
+  featureEngineVersion: string;
+  trendConfigVersion: string;
+  fallbackPolicy: MarketUniverseFallbackPolicy;
+}
+
+export interface WalkForwardRunView {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  status: WalkForwardStatus;
+  stage: WalkForwardStage;
+  progress: number;
+  request: WalkForwardBacktestRequest;
+  /** 回补/复检阶段的实时行情门槛结果。 */
+  readiness: CandleReadiness | null;
+  /** 未达到 requiredBars 或新鲜度门槛、明确不会进入研究的市场。 */
+  excludedSymbols: PipelineExcludedSymbol[];
+  result: WalkForwardBacktestResult | null;
+  error: string | null;
+  warnings: string[];
 }
 
 // ---------------------------------------------------------------------------

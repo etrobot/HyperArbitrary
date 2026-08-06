@@ -26,6 +26,10 @@ import { createResearchRouter } from './api/research.js';
 import { createPipelineRouter } from './api/pipeline.js';
 import { PipelineRunRepository } from './repositories/pipelineRuns.js';
 import { PipelineManager } from './services/pipelineManager.js';
+import { WalkForwardRepository } from './repositories/walkForward.js';
+import { AssetCtxArchiveProvider } from './services/assetCtxArchive.js';
+import { WalkForwardManager } from './services/walkForwardManager.js';
+import { createWalkForwardRouter } from './api/walkForward.js';
 
 export interface AppServices {
   database: DatabaseClient;
@@ -40,6 +44,7 @@ export interface AppServices {
   optimizations: OptimizationManager;
   backfills: BackfillManager;
   pipelines: PipelineManager;
+  walkForward: WalkForwardManager;
 }
 
 export function createServices(): AppServices {
@@ -82,6 +87,19 @@ export function createServices(): AppServices {
     backtestRuns,
   );
   pipelines.resume();
+  const walkForward = new WalkForwardManager(
+    new WalkForwardRepository(database),
+    markets,
+    history,
+    historyIngest,
+    researchRuns,
+    new AssetCtxArchiveProvider({
+      archiveUrl: config.hyperliquidMarketArchiveUrl,
+      archivePath: config.hyperliquidMarketArchivePath,
+      extractPath: config.hyperliquidMarketArchiveExtractPath,
+    }),
+  );
+  walkForward.resume();
   return {
     database,
     markets,
@@ -94,6 +112,7 @@ export function createServices(): AppServices {
     optimizations,
     backfills,
     pipelines,
+    walkForward,
     // 调度器在没有 paper 账户时空转，因此默认装配是安全的。
     paperScheduler: config.paper.enabled
       ? new PaperTradingScheduler(paper, { intervalMs: config.paper.intervalMs })
@@ -112,6 +131,7 @@ export function createApp(services: AppServices): Express {
   app.use('/api/research', createResearchRouter(services.history, services.historyIngest, services.marketData, services.researchRuns));
   app.use('/api/backtest', createBacktestRouter(services.history, services.historyIngest, services.backtestRuns));
   app.use('/api/pipeline', createPipelineRouter(services.pipelines));
+  app.use('/api/walk-forward-backtest', createWalkForwardRouter(services.walkForward));
   app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.marketData));
   app.use('/api/paper', createPaperRouter(services.paper, services.paperScheduler));
   app.use('/api', (_request, response) => {

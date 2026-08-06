@@ -19,7 +19,8 @@
     "typecheck": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project tsconfig.backend.json",
     "test": "tsx --test \"test/*.test.ts\" && npm run typecheck",
     "backfill": "tsx scripts/backfill.ts",
-    "snapshot": "tsx scripts/snapshot.ts"
+    "snapshot": "tsx scripts/snapshot.ts",
+    "verify:asset-ctx": "tsx scripts/verifyAssetCtxArchive.ts"
   },
   "dependencies": {
     "cors": "^2.8.6",

@@ -40,6 +40,10 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     const missing = await fetch(`${base}/api/optimization/runs/does-not-exist`);
     assert.equal(missing.status, 404);
 
+    const latestPipeline = await fetch(`${base}/api/pipeline/runs/latest`);
+    assert.equal(latestPipeline.status, 200);
+    assert.equal(await latestPipeline.json(), null);
+
     const coverage = await fetch(`${base}/api/data/coverage?days=7`);
     // 无市场数据时返回 500（无快照），而不是进程崩溃；健康检查仍可用。
     assert.ok([200, 500].includes(coverage.status));
@@ -54,5 +58,25 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
       body: JSON.stringify({}),
     });
     assert.equal(legacyBackfill.status, 404);
+
+    const walkForward = await fetch(`${base}/api/walk-forward-backtest/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ startTime: 0, endTime: 2 * 24 * 60 * 60 * 1000, marketUniverseMode: 'recorded_snapshot', fallbackPolicy: 'strict', backfill: false }),
+    });
+    assert.equal(walkForward.status, 202);
+    const created = await walkForward.json() as { id: string };
+    type WalkResponse = { status: string; result?: { selections?: unknown[] } };
+    let final: WalkResponse | undefined;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const response = await fetch(`${base}/api/walk-forward-backtest/runs/${created.id}`);
+      final = await response.json() as WalkResponse;
+      if (final.status !== 'queued' && final.status !== 'running') break;
+    }
+    assert.equal(final?.status, 'completed');
+    assert.equal(final?.result?.selections?.length, 2);
+    const universes = await fetch(`${base}/api/walk-forward-backtest/runs/${created.id}/universes`);
+    assert.equal(universes.status, 200);
   });
 });

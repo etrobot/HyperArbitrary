@@ -75,13 +75,24 @@ export class MarketHistoryRepository {
 
   saveFunding(rows: FundingBar[]): number {
     if (!rows.length) return 0;
+    // 旧数据可能带有几十毫秒的传输抖动；先统一到 UTC 小时桶，再写入，
+    // 避免同一 funding 观测以两个原始 timestamp 落库。
+    const buckets = new Map<string, { symbol: string; timestamp: number; sum: number; count: number }>();
+    for (const row of rows) {
+      const timestamp = Math.floor(row.timestamp / HOUR_MS) * HOUR_MS;
+      const key = `${row.symbol}\u0000${timestamp}`;
+      const bucket = buckets.get(key);
+      if (bucket) { bucket.sum += row.fundingRate; bucket.count += 1; }
+      else buckets.set(key, { symbol: row.symbol, timestamp, sum: row.fundingRate, count: 1 });
+    }
+    const normalizedRows = [...buckets.values()].map((bucket) => ({ symbol: bucket.symbol, timestamp: bucket.timestamp, fundingRate: bucket.sum / bucket.count }));
     const statement = this.database.db.prepare(`
       INSERT INTO funding_rates (symbol, timestamp, funding_rate) VALUES (?, ?, ?)
       ON CONFLICT(symbol, timestamp) DO UPDATE SET funding_rate = excluded.funding_rate
     `);
     return this.database.transaction(() => {
-      for (const row of rows) statement.run(row.symbol, row.timestamp, row.fundingRate);
-      return rows.length;
+      for (const row of normalizedRows) statement.run(row.symbol, row.timestamp, row.fundingRate);
+      return normalizedRows.length;
     });
   }
 
@@ -96,18 +107,52 @@ export class MarketHistoryRepository {
     `).all(...symbols, startTime, endTime) as unknown as CandleBar[];
   }
 
+  /**
+   * 用已收盘 1h K 线重建 as-of 前 24 小时成交额。这个值明确是估算值，
+   * 不与 API 的 dayNtlVlm 混用，也不会读取 decisionTime 之后的数据。
+   */
+  candleNotional24h(asOf: number, limit = 50): Array<{ symbol: string; estimatedNotional: number; barCount: number }> {
+    return this.database.db.prepare(`
+      SELECT symbol,
+             SUM(estimated_notional_volume) AS estimatedNotional,
+             COUNT(*) AS barCount
+      FROM candles
+      WHERE timestamp >= ? AND timestamp < ? AND close_timestamp <= ?
+      GROUP BY symbol
+      -- There are exactly 24 possible hourly timestamps in this half-open
+      -- window. The primary key prevents duplicates, so COUNT(*) = 24 is a
+      -- strict completeness check and rejects gaps/late listings.
+      HAVING COUNT(*) = 24
+      ORDER BY estimatedNotional DESC, symbol ASC
+      LIMIT ?
+    `).all(asOf - 24 * HOUR_MS, asOf, asOf, Math.max(1, Math.trunc(limit))) as unknown as Array<{ symbol: string; estimatedNotional: number; barCount: number }>;
+  }
+
+  /** 只返回在 as-of 前确实出现过 candle 的市场，避免把未来上市市场计入覆盖率。 */
+  knownSymbolsAtOrBefore(asOf: number): string[] {
+    const rows = this.database.db.prepare(`
+      SELECT DISTINCT symbol FROM candles
+      WHERE timestamp < ? AND close_timestamp <= ?
+      ORDER BY symbol ASC
+    `).all(asOf, asOf) as Array<{ symbol?: string }>;
+    return rows.map((row) => row.symbol).filter((symbol): symbol is string => typeof symbol === 'string' && symbol.length > 0);
+  }
+
   funding(symbol: string, startTime: number, endTime: number): FundingBar[] {
     const rows = this.database.db.prepare(`
       SELECT symbol, timestamp, funding_rate AS fundingRate
       FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp ASC
     `).all(symbol, startTime, endTime) as unknown as FundingBar[];
-    const normalized = rows.map((row) => ({ ...row, timestamp: Math.floor(row.timestamp / HOUR_MS) * HOUR_MS }));
-    const timestamps = new Set<number>();
-    for (const row of normalized) {
-      if (timestamps.has(row.timestamp)) throw new Error(`funding 存在重复小时桶: ${symbol}@${row.timestamp}`);
-      timestamps.add(row.timestamp);
+    const buckets = new Map<number, { sum: number; count: number }>();
+    for (const row of rows) {
+      const timestamp = Math.floor(row.timestamp / HOUR_MS) * HOUR_MS;
+      const bucket = buckets.get(timestamp);
+      if (bucket) { bucket.sum += row.fundingRate; bucket.count += 1; }
+      else buckets.set(timestamp, { sum: row.fundingRate, count: 1 });
     }
-    return normalized;
+    return [...buckets.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([timestamp, bucket]) => ({ symbol, timestamp, fundingRate: bucket.sum / bucket.count }));
 }
 
   countCandles(symbol: string, startTime: number, endTime: number): number {
@@ -119,7 +164,7 @@ export class MarketHistoryRepository {
 
   countFunding(symbol: string, startTime: number, endTime: number): number {
     const row = this.database.db.prepare(
-      'SELECT COUNT(*) AS count FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+      'SELECT COUNT(DISTINCT (timestamp / 3600000)) AS count FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
     ).get(symbol, startTime, endTime) as { count: number } | undefined;
     return row?.count ?? 0;
   }
@@ -136,12 +181,12 @@ export class MarketHistoryRepository {
 
   latestFundingTimestamp(symbol: string): number | null {
     const row = this.database.db.prepare('SELECT MAX(timestamp) AS t FROM funding_rates WHERE symbol = ?').get(symbol) as { t: number | null } | undefined;
-    return row?.t ?? null;
+    return row?.t === null || row?.t === undefined ? null : Math.floor(row.t / HOUR_MS) * HOUR_MS;
   }
 
   earliestFundingTimestamp(symbol: string): number | null {
     const row = this.database.db.prepare('SELECT MIN(timestamp) AS t FROM funding_rates WHERE symbol = ?').get(symbol) as { t: number | null } | undefined;
-    return row?.t ?? null;
+    return row?.t === null || row?.t === undefined ? null : Math.floor(row.t / HOUR_MS) * HOUR_MS;
   }
 }
 
@@ -215,6 +260,8 @@ export interface IngestOptions {
   minimumBars?: number;
   /** 研究场景下允许较晚上市的 symbol 缺少上市前历史，不重复请求不可存在的数据。 */
   ignorePreListingHistory?: boolean;
+  /** 每完成一个 symbol 后回调，供编排任务持久化细粒度进度。 */
+  onSymbolCompleted?: (result: IngestSymbolResult, completed: number, total: number) => void;
 }
 
 export interface IngestSymbolResult {
@@ -312,6 +359,8 @@ export class HistoryIngestService {
         } catch (error) {
           result.error = error instanceof Error ? error.message : String(error);
         }
+        const completed = results.filter((item) => item !== undefined).length;
+        options.onSymbolCompleted?.(result, completed, symbols.length);
         if (requestGapMs) await delay(requestGapMs);
       }
     };

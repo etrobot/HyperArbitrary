@@ -194,6 +194,38 @@ export class MarketRepository {
     return this.snapshotById(id);
   }
 
+  /**
+   * 返回不晚于 as-of 时点的最近快照。动态历史回测只能调用这个接口，
+   * 不允许以 latestSnapshot() 代替，否则会把未来的市场池带回历史。
+   */
+  snapshotAtOrBefore(asOf: number): { snapshot: MarketRankingSnapshot; capturedAt: number; ageMs: number } | null {
+    const row = this.database.db
+      .prepare('SELECT id, captured_at FROM market_snapshots WHERE captured_at <= ? ORDER BY captured_at DESC LIMIT 1')
+      .get(asOf) as { id?: string; captured_at?: number } | undefined;
+    if (!row?.id || typeof row.captured_at !== 'number') return null;
+    const snapshot = this.snapshotById(row.id);
+    if (!snapshot) return null;
+    return { snapshot, capturedAt: row.captured_at, ageMs: Math.max(0, asOf - row.captured_at) };
+  }
+
+  /** 用于 candle_notional_24h 模式的历史已知市场全集。 */
+  allKnownSymbols(): string[] {
+    const rows = this.database.db
+      .prepare('SELECT symbol FROM markets ORDER BY symbol ASC')
+      .all() as Array<{ symbol?: string }>;
+    return rows.map((row) => row.symbol).filter((symbol): symbol is string => typeof symbol === 'string' && symbol.length > 0);
+  }
+
+  snapshotCoverage(startTime: number, endTime: number): Array<{ id: string; capturedAt: number; eligibleCount: number }> {
+    const rows = this.database.db.prepare(`
+      SELECT id, captured_at, eligible_count AS eligibleCount
+      FROM market_snapshots
+      WHERE captured_at >= ? AND captured_at < ?
+      ORDER BY captured_at ASC
+    `).all(startTime, endTime) as unknown as Array<{ id: string; capturedAt: number; eligibleCount: number }>;
+    return rows;
+  }
+
   private snapshotById(id: string | null): MarketRankingSnapshot | null {
     const predicate = id === null
       ? `snapshot.id = (SELECT id FROM market_snapshots ORDER BY captured_at DESC LIMIT 1)`

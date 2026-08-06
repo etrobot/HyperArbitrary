@@ -16,6 +16,8 @@ export const MIN_DAY_NTL_VLM = 10_000_000;
 export const MAX_SPREAD_BPS = 8;
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
+/** Public bulk market-data archive; avoids the requester-pays S3 asset_ctxs path. */
+export const HYPERLIQUID_MARKET_ARCHIVE_URL = 'https://frequenthippo.ddns.net/wp-content/uploads/hyperliquid_download-data.7z';
 export const HYPERLIQUID_CANDLE_INTERVAL = '1h';
 export const HYPERLIQUID_REQUEST_TIMEOUT_MS = 15_000;
 /** candleSnapshot 单次最多返回 5000 根 K 线，回补必须分页 */
