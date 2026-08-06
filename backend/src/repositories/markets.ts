@@ -187,6 +187,17 @@ export class MarketRepository {
   }
 
   latestSnapshot(): MarketRankingSnapshot | null {
+    return this.snapshotById(null);
+  }
+
+  getSnapshot(id: string): MarketRankingSnapshot | null {
+    return this.snapshotById(id);
+  }
+
+  private snapshotById(id: string | null): MarketRankingSnapshot | null {
+    const predicate = id === null
+      ? `snapshot.id = (SELECT id FROM market_snapshots ORDER BY captured_at DESC LIMIT 1)`
+      : 'snapshot.id = ?';
     const rows = this.database.db
       .prepare(`
         SELECT
@@ -218,12 +229,10 @@ export class MarketRepository {
         LEFT JOIN markets AS market ON market.symbol = ranking.symbol
         LEFT JOIN asset_context_snapshots AS context
           ON context.snapshot_id = snapshot.id AND context.symbol = ranking.symbol
-        WHERE snapshot.id = (
-          SELECT id FROM market_snapshots ORDER BY captured_at DESC LIMIT 1
-        )
+        WHERE ${predicate}
         ORDER BY ranking.rank ASC
       `)
-      .all() as unknown as StoredRankingRow[];
+      .all(...(id === null ? [] : [id])) as unknown as StoredRankingRow[];
     return toSnapshot(rows);
   }
 

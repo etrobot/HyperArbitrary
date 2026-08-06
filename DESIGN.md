@@ -142,7 +142,7 @@ spacing:
 components:
   button-primary:
     backgroundColor: "{colors.primary}"
-    textColor: "{colors.on-primary}"
+    textColor: "{colors.canvas}"
     typography: "{typography.button}"
     rounded: "{rounded.md}"
     padding: 12px 20px

@@ -23,6 +23,9 @@ import { CachedResearchProvider, PaperTradingService } from './services/paperTra
 import { PaperTradingScheduler } from './services/scheduler.js';
 import { createBacktestRouter } from './api/research.js';
 import { createResearchRouter } from './api/research.js';
+import { createPipelineRouter } from './api/pipeline.js';
+import { PipelineRunRepository } from './repositories/pipelineRuns.js';
+import { PipelineManager } from './services/pipelineManager.js';
 
 export interface AppServices {
   database: DatabaseClient;
@@ -36,6 +39,7 @@ export interface AppServices {
   backtestRuns: BacktestRunTaskRepository;
   optimizations: OptimizationManager;
   backfills: BackfillManager;
+  pipelines: PipelineManager;
 }
 
 export function createServices(): AppServices {
@@ -68,6 +72,16 @@ export function createServices(): AppServices {
   const backtestRuns = new BacktestRunTaskRepository(database);
   const optimizations = new OptimizationManager(new OptimizationRunRepository(database));
   const backfills = new BackfillManager(new DataBackfillRepository(database), historyIngest);
+  const pipelines = new PipelineManager(
+    new PipelineRunRepository(database),
+    marketData,
+    markets,
+    history,
+    backfills,
+    researchRuns,
+    backtestRuns,
+  );
+  pipelines.resume();
   return {
     database,
     markets,
@@ -79,6 +93,7 @@ export function createServices(): AppServices {
     backtestRuns,
     optimizations,
     backfills,
+    pipelines,
     // 调度器在没有 paper 账户时空转，因此默认装配是安全的。
     paperScheduler: config.paper.enabled
       ? new PaperTradingScheduler(paper, { intervalMs: config.paper.intervalMs })
@@ -96,6 +111,7 @@ export function createApp(services: AppServices): Express {
   app.use('/api/data', createDataRouter(services.history, services.historyIngest, services.backfills, services.marketData));
   app.use('/api/research', createResearchRouter(services.history, services.historyIngest, services.marketData, services.researchRuns));
   app.use('/api/backtest', createBacktestRouter(services.history, services.historyIngest, services.backtestRuns));
+  app.use('/api/pipeline', createPipelineRouter(services.pipelines));
   app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.marketData));
   app.use('/api/paper', createPaperRouter(services.paper, services.paperScheduler));
   app.use('/api', (_request, response) => {

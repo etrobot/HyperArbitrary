@@ -9,6 +9,7 @@ import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
 import { PORTFOLIO_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
+import { requiredBacktestBars } from '../backtest/requirements.js';
 
 export function createOptimizationRouter(
   history: MarketHistoryRepository,
@@ -28,7 +29,7 @@ export function createOptimizationRouter(
       const symbolList = [...symbols];
       const endTime = typeof body?.endTime === 'number' ? body.endTime : Date.now();
       const startTime = typeof body?.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
-      const requiredBars = 60;
+      const requiredBars = requiredBacktestBars(pairs);
       if (body?.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
       const bars = history.candles(symbolList, startTime, endTime);
       const readiness = inspectCandleReadiness({ bars, symbols: symbolList, requiredBars, endTime });
@@ -44,7 +45,7 @@ export function createOptimizationRouter(
         bars: barsBySymbol.get(symbol) ?? [],
         funding: history.funding(symbol, startTime, endTime),
       }));
-      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
       const baseConfig = { ...DEFAULT_PORTFOLIO_CONFIG, ...((body?.baseConfig as Partial<PortfolioBacktestConfig> | undefined) ?? {}) };
       const axes = (Array.isArray(body?.axes) ? body.axes as OptimizationAxis[] : DEFAULT_SEARCH_AXES).filter((a) => AXIS_KEYS.has(a.key));
       const options = (body?.options ?? {}) as object;

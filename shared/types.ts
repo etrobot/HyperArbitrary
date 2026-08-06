@@ -114,6 +114,10 @@ export interface ResearchSummary {
   pairCount: number;
   hypothesisCount: number;
   fdrPassedCount: number;
+  /** 置换检验通过数；滚动研究为各 fold 之和。 */
+  permutationPassedCount?: number;
+  /** 经过跨 fold 稳定性过滤的最终候选数。 */
+  stableCandidateCount?: number;
   survivorBias: boolean;
 }
 
@@ -677,6 +681,141 @@ export interface PortfolioBacktestResult {
   trendConfigVersion?: string;
   /** UI-only task metadata; it does not affect backtest calculations. */
   cacheHit?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 一键研究 + 回测 pipeline
+// ---------------------------------------------------------------------------
+
+export type PipelineStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'completed_empty'
+  | 'partial_failed'
+  | 'failed'
+  | 'cancelled';
+
+export type PipelineStage =
+  | 'snapshot'
+  | 'readiness'
+  | 'backfill'
+  | 'verify'
+  | 'research'
+  | 'pair_backtests'
+  | 'portfolio_backtest'
+  | 'ranking'
+  | 'completed';
+
+export type PipelineExcludedReason =
+  | 'insufficient_bars'
+  | 'stale'
+  | 'backfill_failed';
+
+export interface CandleReadinessSymbol {
+  symbol: string;
+  barCount: number;
+  latestTimestamp: number | null;
+  enoughBars: boolean;
+  fresh: boolean;
+  missingBars: number;
+  staleByMs: number | null;
+}
+
+export interface CandleReadiness {
+  ready: boolean;
+  requiredBars: number;
+  freshnessMs: number;
+  endTime: number;
+  symbols: CandleReadinessSymbol[];
+}
+
+export interface PipelineExcludedSymbol {
+  symbol: string;
+  reason: PipelineExcludedReason;
+  barCount: number;
+  missingBars: number;
+  latestTimestamp: number | null;
+  staleByMs: number | null;
+}
+
+export type PipelinePairBacktestStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface PipelinePairBacktest {
+  pairId: string;
+  runId: string | null;
+  status: PipelinePairBacktestStatus;
+  error: string | null;
+  result?: PortfolioBacktestResult | null;
+}
+
+export interface PipelineRankingRow {
+  rank: number;
+  pairId: string;
+  leader: string;
+  follower: string;
+  researchScore: number;
+  foldsSelected: number | null;
+  foldsTotal: number | null;
+  selectionRate: number | null;
+  validationLagEdge: number;
+  permutationP: number;
+  backtestStatus: 'completed' | 'failed' | 'cancelled' | 'skipped';
+  totalReturnPct: number | null;
+  sharpe: number | null;
+  maxDrawdownPct: number | null;
+  winRate: number | null;
+  profitFactor: number | null;
+  tradeCount: number | null;
+  totalCosts: number | null;
+  error: string | null;
+}
+
+export interface PipelineResult {
+  research: RollingResearchResult;
+  ranking: PipelineRankingRow[];
+  portfolioBacktest: PortfolioBacktestResult | null;
+  warnings: string[];
+}
+
+export interface PipelineRunRequest {
+  snapshotId?: string;
+  symbols?: string[];
+  days?: number;
+  endTime?: number;
+  researchConfig?: Partial<ResearchConfig>;
+  rollingOptions?: {
+    folds?: number;
+    validationRatio?: number;
+    rollStepBars?: number;
+    minFoldsRatio?: number;
+    trend?: boolean;
+    seed?: number;
+  };
+  backtestConfig?: Partial<PortfolioBacktestConfig>;
+  runPortfolioBacktest?: boolean;
+}
+
+export interface PipelineRunView {
+  id: string;
+  status: PipelineStatus;
+  stage: PipelineStage;
+  progress: number;
+  snapshotId: string;
+  symbols: string[];
+  endTime: number;
+  requiredBars: number;
+  readiness: CandleReadiness | null;
+  excludedSymbols: PipelineExcludedSymbol[];
+  researchRunId: string | null;
+  pairBacktests: PipelinePairBacktest[];
+  portfolioBacktestRunId: string | null;
+  result: PipelineResult | null;
+  error: string | null;
+  /** 用于服务重启后恢复；不是统计结果的一部分。 */
+  request?: PipelineRunRequest;
+  backfillRunId?: string | null;
+  warnings?: string[];
 }
 
 // ---------------------------------------------------------------------------

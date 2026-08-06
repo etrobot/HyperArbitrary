@@ -8,6 +8,7 @@
 import type { BackfillSummary, BackfillSymbolResult } from '../../../shared/types.js';
 import { HistoryIngestService } from './klineIngest.js';
 import { DataBackfillRepository } from '../repositories/backfills.js';
+import { structuredLog } from '../util/structuredLog.js';
 
 const DEFAULT_CONCURRENCY = 3;
 
@@ -16,6 +17,10 @@ export interface BackfillJob {
   startTime: number;
   endTime: number;
   symbols: string[];
+  minimumBars?: number;
+  ignorePreListingHistory?: boolean;
+  pipelineRunId?: string;
+  onSymbolCompleted?: (result: BackfillSymbolResult, durationMs: number) => void;
 }
 
 export class BackfillManager {
@@ -37,7 +42,11 @@ export class BackfillManager {
 
   private enqueue(runId: string, job: BackfillJob): void {
     this.queue = this.queue.then(async () => {
-      if (this.cancelled.has(runId)) return;
+      if (this.cancelled.has(runId)) {
+        this.repository.update(runId, { status: 'cancelled', error: 'cancelled by user' });
+        this.cancelled.delete(runId);
+        return;
+      }
       try {
         await this.execute(runId, job);
       } catch (error) {
@@ -88,8 +97,14 @@ export class BackfillManager {
         if (symbol === undefined) return;
         const entry: BackfillSymbolResult = { symbol, candles: 0, funding: 0 };
         results[index] = entry;
+        const started = performance.now();
         try {
-          const summary = await this.ingest.backfillSymbols([symbol], { startTime: job.startTime, endTime: job.endTime });
+          const summary = await this.ingest.backfillSymbols([symbol], {
+            startTime: job.startTime,
+            endTime: job.endTime,
+            minimumBars: job.minimumBars,
+            ignorePreListingHistory: job.ignorePreListingHistory,
+          });
           const row = summary.results[0];
           entry.candles = row?.candles ?? 0;
           entry.funding = row?.funding ?? 0;
@@ -99,6 +114,22 @@ export class BackfillManager {
         } catch (error) {
           entry.error = error instanceof Error ? error.message : String(error);
         }
+        const durationMs = Number((performance.now() - started).toFixed(1));
+        job.onSymbolCompleted?.(entry, durationMs);
+        structuredLog({
+          level: entry.error ? 'warn' : 'info',
+          module: 'backfillManager',
+          stage: 'backfill_symbol_completed',
+          operation: 'backfill',
+          pipelineRunId: job.pipelineRunId,
+          backfillRunId: runId,
+          symbol,
+          startTime: job.startTime,
+          endTime: job.endTime,
+          savedBars: entry.candles,
+          durationMs,
+          error: entry.error,
+        });
         flush();
       }
     };

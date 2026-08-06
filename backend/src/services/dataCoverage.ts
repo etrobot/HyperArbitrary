@@ -4,29 +4,20 @@ import {
   HISTORY_END_DRIFT_MS,
   HOUR_MS,
 } from '../../../shared/constants.js';
-import type { CandleBar, DataCoverage, DataGap, SymbolCoverage } from '../../../shared/types.js';
+import type {
+  CandleBar,
+  CandleReadiness,
+  CandleReadinessSymbol,
+  DataCoverage,
+  DataGap,
+  SymbolCoverage,
+} from '../../../shared/types.js';
 
 export interface CoverageRow {
   symbol: string;
   timestamp: number;
-}
-
-export interface CandleReadinessSymbol {
-  symbol: string;
-  barCount: number;
-  latestTimestamp: number | null;
-  enoughBars: boolean;
-  fresh: boolean;
-  missingBars: number;
-  staleByMs: number | null;
-}
-
-export interface CandleReadiness {
-  ready: boolean;
-  requiredBars: number;
-  freshnessMs: number;
-  endTime: number;
-  symbols: CandleReadinessSymbol[];
+  /** 可选：存在时也必须早于请求 cutoff。 */
+  closeTimestamp?: number;
 }
 
 /**
@@ -84,6 +75,7 @@ export function computeCoverage(input: {
 }): DataCoverage {
   const bySymbol = new Map<string, Set<number>>();
   for (const row of input.rows) {
+    if (row.timestamp >= input.requestedEnd || (row.closeTimestamp !== undefined && row.closeTimestamp >= input.requestedEnd)) continue;
     let set = bySymbol.get(row.symbol);
     if (!set) { set = new Set(); bySymbol.set(row.symbol, set); }
     set.add(row.timestamp);

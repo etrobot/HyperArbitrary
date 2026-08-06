@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import type { PairResearchResult, PortfolioBacktestConfig, ResearchConfig } from '../../../shared/types.js';
-import { DEFAULT_RESEARCH_CONFIG, rollingContextBars, type RollingResearchOptions } from '../research/engine.js';
+import { DEFAULT_RESEARCH_CONFIG, type RollingResearchOptions } from '../research/engine.js';
+import { requiredResearchBars } from '../research/requirements.js';
 import { HOUR, type HistoryIngestService, type MarketHistoryRepository } from '../services/klineIngest.js';
 import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
 import { ResearchRunTaskRepository, BacktestRunTaskRepository } from '../repositories/runs.js';
 import type { MarketDataService } from '../services/marketData.js';
-import { MIN_VALIDATION_BARS, PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
 import { runInWorker } from '../services/workerRunner.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
+import { requiredBacktestBars } from '../backtest/requirements.js';
 import { structuredLog } from '../util/structuredLog.js';
 
 const FEATURE_ENGINE_VERSION = 'market-frame-polars-v1';
@@ -59,7 +61,7 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       // The worker performs rolling research. Readiness must cover the
       // complete requested rolling context, otherwise a symbol can pass the
       // check but disappear from the earliest fold.
-      const requiredBars = Math.max(rollingContextBars(config, options) + config.maxLagBars, config.minOverlapBars + config.maxLagBars + MIN_VALIDATION_BARS);
+      const requiredBars = requiredResearchBars(config, options);
       if (body.backfill !== false) {
         await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, ignorePreListingHistory: true });
       }
@@ -71,7 +73,7 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       if (series.length < 2) return response.status(422).json({ detail: '回补后仍没有至少两个满足 bar 数量和新鲜度的研究标的', readiness });
 
       const serializableSeries = series.map((s) => ({ symbol: s.symbol, bars: s.bars.map((b) => b.timestamp) }));
-      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: readySymbols, requestedStart: startTime, requestedEnd: endTime });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })), symbols: readySymbols, requestedStart: startTime, requestedEnd: endTime });
       if (!researchRepo) return response.status(501).json({ detail: '研究任务仓库未装配' });
       const strategyVersion = options.strategyVersion ?? RESEARCH_STRATEGY_VERSION;
       const cacheKey = JSON.stringify({
@@ -174,17 +176,17 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
       const symbolList = [...symbols];
       const endTime = typeof body.endTime === 'number' ? body.endTime : Date.now();
       const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
-      const requiredBars = 60;
+      const config = (body.config ?? {}) as Partial<PortfolioBacktestConfig>;
+      const requiredBars = requiredBacktestBars(pairs, config);
       if (body.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
       const bars = history.candles(symbolList, startTime, endTime);
       const readiness = inspectCandleReadiness({ bars, symbols: symbolList, requiredBars, endTime });
       if (!readiness.ready) return response.status(422).json({ detail: '回补后行情仍不满足回测 bar 数量或新鲜度要求', readiness });
       const barsBySymbol = groupCandles(bars);
       const series: BacktestSeries[] = symbolList.map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [], funding: history.funding(symbol, startTime, endTime) }));
-      const config = (body.config ?? {}) as Partial<PortfolioBacktestConfig>;
       const format = (config as unknown as Record<string, unknown>);
       if (!backtestRepo) return response.status(501).json({ detail: '回测任务仓库未装配' });
-      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
+      const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
       const strategyVersion = (format.strategyVersion as string | undefined) ?? PORTFOLIO_STRATEGY_VERSION;
       const datasetVersion = coverage.datasetVersion ?? (format.datasetVersion as string | null) ?? null;
       const cacheKey = JSON.stringify({ operation: 'portfolioBacktest', pairs: pairs.map((p) => p.pairId).sort(), config, startTime, endTime, datasetVersion, dataCutoff: endTime, strategyVersion, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });

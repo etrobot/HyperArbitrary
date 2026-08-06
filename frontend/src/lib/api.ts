@@ -10,13 +10,21 @@ import type {
   PairResearchResult,
   PortfolioBacktestConfig,
   PortfolioBacktestResult,
+  PipelineRunRequest,
+  PipelineRunView,
 } from '../../../shared/types';
 
 const API = '/api';
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly payload: unknown) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API}${path}`, { headers: { 'content-type': 'application/json' }, ...init });
   const payload = await response.json() as T & { detail?: string };
-  if (!response.ok) throw new Error(payload.detail ?? `API ${response.status}`);
+  if (!response.ok) throw new ApiError(payload.detail ?? `API ${response.status}`, response.status, payload);
   return payload;
 }
 export const fetchMarkets = () => request<MarketRankingSnapshot>('/markets');
@@ -47,6 +55,32 @@ export const runBacktest = async (pair: PairResearchResult, config: Partial<Port
   const response = await request<TaskResponse<PortfolioBacktestResult>>('/backtest/runs', { method: 'POST', body: JSON.stringify({ pairs: [pair], config }) });
   return waitForRun(`/backtest/runs/${response.id}`, response);
 };
+export const createPipelineRun = (input: PipelineRunRequest) => request<{ id: string; status: string }>('/pipeline/runs', { method: 'POST', body: JSON.stringify(input) });
+export const fetchPipelineRun = (id: string) => request<PipelineRunView>(`/pipeline/runs/${id}`);
+export const cancelPipelineRun = (id: string) => request<PipelineRunView>(`/pipeline/runs/${id}/cancel`, { method: 'POST' });
+
+export async function waitForPipeline(
+  id: string,
+  onUpdate: (run: PipelineRunView) => void,
+): Promise<PipelineRunView> {
+  let failures = 0;
+  let delayMs = 500;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    try {
+      const run = await fetchPipelineRun(id);
+      failures = 0;
+      delayMs = 500;
+      onUpdate(run);
+      if (['completed', 'completed_empty', 'partial_failed', 'failed', 'cancelled'].includes(run.status)) return run;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 6) throw error;
+      delayMs = Math.min(2000, 500 * (failures + 1));
+      console.warn('pipeline polling failed', { id, failures, error });
+    }
+  }
+}
 export const fetchPaper = () => request<PaperAccountSnapshot>('/paper');
 export const createPaperAccount = (initialCapital: number, config?: Partial<PaperTradingConfig>) => request<PaperAccountSnapshot>('/paper/account', { method: 'POST', body: JSON.stringify({ initialCapital, config }) });
 export const runPaperEvaluation = () => request<PaperEvaluationResult>('/paper/evaluate', { method: 'POST' });

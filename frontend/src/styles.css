@@ -67,6 +67,11 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(250, 255, 10
 
 .empty-state { @apply flex flex-col items-center justify-center gap-2 py-10 text-muted text-center text-[11px] leading-relaxed; }
 
+.metric-card { @apply flex flex-col gap-1 px-3.5 py-3 border border-hairline bg-surface-card rounded-lg; }
+.metric-card small { @apply text-muted-soft font-medium text-[10px] font-mono tracking-[.09em]; }
+.metric-card strong { @apply text-ink font-semibold text-xl font-mono; }
+.metric-card span { @apply text-muted text-[11px]; }
+
 .chart-panel { @apply mt-2 px-2 py-2.5 border border-hairline bg-bg/55 rounded-lg; }
 .chart-title { @apply flex items-center justify-between gap-2 px-0.5 text-muted-soft font-medium text-[11px] font-mono tracking-wider; }
 .chart-empty { @apply min-h-[120px] flex flex-col items-center justify-center gap-2 text-muted text-center text-[11px] leading-relaxed; }
@@ -82,6 +87,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(250, 255, 10
 
 .primary-button { @apply inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active; }
 .primary-button.wide { @apply w-full; }
+/* 主按钮背景是亮黄色，显式锁定深色文字，避免全局 button color 或主题工具类覆盖。 */
+.primary-button, button.bg-primary { color: #0a0a0a !important; }
 
 .icon-button { @apply grid size-8 place-items-center border border-hairline bg-surface-card text-muted cursor-pointer rounded-md hover:text-ink hover:border-hairline-strong; }
 

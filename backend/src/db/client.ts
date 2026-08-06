@@ -12,7 +12,7 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
  * - 1 -> 2：历史 / 研究表
  * - 2 -> 3：模拟交易账本（paper_*）
  */
-const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5]);
+const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6]);
 
 export class DatabaseClient {
   readonly db: DatabaseSync;
@@ -46,6 +46,7 @@ export class DatabaseClient {
 
     if (current < 4) this.migrateTo4();
     if (current < 6) this.migrateTo6();
+    if (current < 7) this.migrateTo7();
 
     let version = current;
     while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
@@ -93,6 +94,35 @@ export class DatabaseClient {
     for (const table of ['research_runs', 'backtest_runs', 'optimization_runs']) {
       if (!columns(table).has('stage')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'`);
     }
+  }
+
+  /** v6 -> v7：一键 pipeline 编排任务。 */
+  private migrateTo7(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pipeline_runs (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        stage TEXT NOT NULL DEFAULT 'snapshot',
+        progress REAL NOT NULL DEFAULT 0,
+        snapshot_id TEXT NOT NULL DEFAULT '',
+        symbols_json TEXT NOT NULL DEFAULT '[]',
+        end_time INTEGER NOT NULL,
+        required_bars INTEGER NOT NULL DEFAULT 0,
+        readiness_json TEXT,
+        excluded_json TEXT NOT NULL DEFAULT '[]',
+        backfill_run_id TEXT,
+        research_run_id TEXT,
+        pair_backtests_json TEXT NOT NULL DEFAULT '[]',
+        portfolio_backtest_run_id TEXT,
+        result_json TEXT,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        request_json TEXT NOT NULL,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS pipeline_runs_status_idx ON pipeline_runs(status, updated_at DESC);
+    `);
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

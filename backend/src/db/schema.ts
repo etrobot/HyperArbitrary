@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -300,4 +300,29 @@ export const SCHEMA_SQL = `
     cancelled INTEGER NOT NULL DEFAULT 0,
     completed_at INTEGER
   );
+
+  -- 一键研究 / 回测编排任务。子任务 id 和阶段结果均持久化，服务重启后可继续轮询。
+  CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'snapshot',
+    progress REAL NOT NULL DEFAULT 0,
+    snapshot_id TEXT NOT NULL DEFAULT '',
+    symbols_json TEXT NOT NULL DEFAULT '[]',
+    end_time INTEGER NOT NULL,
+    required_bars INTEGER NOT NULL DEFAULT 0,
+    readiness_json TEXT,
+    excluded_json TEXT NOT NULL DEFAULT '[]',
+    backfill_run_id TEXT,
+    research_run_id TEXT,
+    pair_backtests_json TEXT NOT NULL DEFAULT '[]',
+    portfolio_backtest_run_id TEXT,
+    result_json TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    request_json TEXT NOT NULL,
+    error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS pipeline_runs_status_idx ON pipeline_runs(status, updated_at DESC);
 `;
