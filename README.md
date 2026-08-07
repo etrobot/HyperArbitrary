@@ -67,6 +67,8 @@ npm run backfill -- --days 90  # 整个研究池回补 90 天
 
 正式数据回补、研究和回测均使用异步 runs API。回补通过 `POST /api/data/backfill/runs` 创建任务，研究通过 `POST /api/research/runs`，回测通过 `POST /api/backtest/runs`；调用方轮询对应任务资源获取进度和结果。研究和回测启动前会检查每个标的已收盘 bar 数量与最新 bar 新鲜度，`backfill:false` 会严格跳过采集；回补后仍不达标时返回带逐标的 readiness 明细的 422。旧同步接口不做兼容，必要时可清理旧任务结果并重新采集数据。
 
+研究和回测任务会把请求配置、版本信息、进度、状态以及完整结果 JSON 持久化到 `data/hyperarbitrary.db`。服务或浏览器重启后，可通过 `GET /api/research/runs/latest` 与 `GET /api/backtest/runs/latest` 读取最近一次已完成结果；前端启动时会自动恢复这两类结果。动态 walk-forward 回测同样从 `GET /api/walk-forward-backtest/runs/latest` 恢复最近任务和已完成结果。运行中、失败或结果不完整的任务不会覆盖最近一次可恢复的成功结果。
+
 ## 目录结构
 
 ```text
@@ -100,6 +102,8 @@ docs/                  数据模型与策略说明
 
 实时排行使用 `dayNtlVlm`、`markPx`、`funding`、`openInterest` 和 `impactPxs`。历史回测默认使用 1 小时 K 线，采用下一根 bar 的可成交价格、双边 taker 手续费（默认 0.045%）和**逐小时**资金费率；历史不存在可重建的 impact 深度，因此不伪造历史盘口滑点。Paper Trading 才按实时 impact 深度单独计入滑点。
 
+Lead-Lag 研究和组合回测共享基于 `nodejs-polars` 构建的 `MarketFrame`：K 线先一次性 pivot 成 open/close 宽表，funding 按相同时间轴对齐，再生成收益率、有效性 mask 与回测上下文。列式数据准备由 Polars 完成；有状态的交易撮合、仓位和权益会计仍由 TypeScript 状态机执行。
+
 Candle API 单次最多返回 5000 根，回补向历史方向翻页；未收盘 bar 必须剔除。历史 funding 通过 `fundingHistory` 端点重建，不用当前值回填；原始时间的毫秒级抖动会归一到 UTC 小时桶后与 candle 对齐。历史 open interest 与 impact 价差无法重建，只有本项目开始采集之后的数据。
 
 回补是增量且幂等的：candles 与 funding 分开检查已有数据，最新记录在请求终点前约 2 小时内时直接跳过，避免因市场较晚上市而重复拉取历史；最新数据过旧或不存在时，才从边界开始分页并使用 upsert 写入。`GET /api/data/coverage` 另外按 1h 网格检查中间缺口；当前回补器不会仅凭首尾时间自动修复中间缺口，因此发现中间缺口后只能先报告，不能通过简单重跑保证修复，需使用后续的 gap-repair 机制。`candlesSaved` / `fundingSaved` 是写入（含 upsert 覆盖）的行数，不等于净新增行数。
@@ -129,9 +133,9 @@ Lead-Lag 搜索规模是 `N * (N-1) * maxLagBars`，必须配合 BH-FDR 校正�
 - **权益会计**：组合回测与 Paper Trading 统一使用“自由现金 + 已占用保证金 + 未实现盈亏”的权益口径；本轮策略版本为 `lead-lag-portfolio-v5`。
 - **Paper Trading 口径统一**：Paper 使用与组合回测相同的 beta、sigmaSpread、lag、趋势过滤、sigma TP/SL 和成本地板；旧账户配置不迁移，重置账户即可使用新配置。
 - **参数寻优**：`backend/src/optimization/` 粗网格抽样 + 坐标下降 + 多起点，样本隔离（参数选择只看验证窗），输出样本内、验证窗、独立测试窗、邻域稳健性、逐轴敏感度与 trial 缓存。寻优只搜索交易参数（`positionPct`、`maxPositions`、`signalZ`、TP/SL 倍数、持有期、成本地板、杠杆等），不搜索 FDR 与 Lead-Lag 结构参数。
-- **持久化**：`optimization_runs / optimization_trials / optimization_sensitivity` 表 + `research_runs / backtest_runs` 任务语义（status/progress/version/cache_key）；`POST /api/optimization/runs`、`GET /runs/:id`、`/runs/:id/cancel`、`/runs/:id/trials`。
+- **持久化**：`optimization_runs / optimization_trials / optimization_sensitivity` 表 + `research_runs / backtest_runs` 任务语义（status/progress/version/cache_key/config/result）；研究和回测均可读取最近一次已完成结果，前端启动时自动恢复。寻优接口包括 `POST /api/optimization/runs`、`GET /runs/:id`、`/runs/:id/cancel`、`/runs/:id/trials`。
 
-新增 API：`GET /api/data/coverage`、`POST /api/data/backfill/runs`、`GET /api/data/backfill/runs/:id`、`POST /api/data/backfill/runs/:id/cancel`、`POST /api/research/runs`、`GET /api/research/runs/:id`、`/runs/:id/pairs`、`POST /api/backtest/runs`、`GET /api/backtest/runs/:id`、以及上述寻优接口。旧的同步回补、研究和回测 API 已移除。
+新增 API：`GET /api/data/coverage`、`POST /api/data/backfill/runs`、`GET /api/data/backfill/runs/:id`、`POST /api/data/backfill/runs/:id/cancel`、`POST /api/research/runs`、`GET /api/research/runs/latest`、`GET /api/research/runs/:id`、`/runs/:id/pairs`、`POST /api/backtest/runs`、`GET /api/backtest/runs/latest`、`GET /api/backtest/runs/:id`、以及上述寻优接口。旧的同步回补、研究和回测 API 已移除。
 
 研究与回测正式入口均为异步 runs API；旧同步研究、回测入口不做兼容。任务结果包含数据 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本，重复请求可按完整版本键命中缓存。
 

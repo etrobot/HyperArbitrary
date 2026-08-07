@@ -78,6 +78,11 @@ test('研究任务 API 返回 202，完成后同一 cutoff 命中缓存且 backf
     assert.ok(researchResult.featureEngineVersion);
     assert.ok(researchResult.trendConfigVersion);
     assert.equal(researchResult.dataCutoff, endTime);
+    const latestResponse = await fetch(`${base}/api/research/runs/latest`);
+    assert.equal(latestResponse.status, 200);
+    const latest = await latestResponse.json() as { id?: string; result?: { dataCutoff?: number } };
+    assert.equal(latest.id, first.id);
+    assert.equal(latest.result?.dataCutoff, endTime);
 
     const cachedResponse = await fetch(`${base}/api/research/runs`, {
       method: 'POST',
@@ -116,6 +121,11 @@ test('回测任务 API 返回 202，完成后命中缓存且 cutoff 变化隔离
     const completed = await waitForRun(base, '/api/backtest/runs', first.id);
     assert.equal(completed.status, 'completed');
     assert.equal(completed.stage, 'completed');
+    const latestResponse = await fetch(`${base}/api/backtest/runs/latest`);
+    assert.equal(latestResponse.status, 200);
+    const latest = await latestResponse.json() as { id?: string; result?: { featureEngineVersion?: string } };
+    assert.equal(latest.id, first.id);
+    assert.match(latest.result?.featureEngineVersion ?? '', /polars/i);
 
     const cachedResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal(cachedResponse.status, 200);

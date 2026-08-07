@@ -10,6 +10,7 @@ export interface MarketFrameInput {
   dataCutoff?: number | null;
   rollingWindow?: number;
   includeRolling?: boolean;
+  includeOpen?: boolean;
 }
 
 /**
@@ -25,6 +26,8 @@ export interface MarketFrame {
   readonly symbols: string[];
   readonly timestamps: number[];
   readonly symbolIndex: ReadonlyMap<string, number>;
+  readonly open: Float64Array;
+  readonly openValid: Uint8Array;
   readonly close: Float64Array;
   readonly closeValid: Uint8Array;
   readonly returns: Float64Array;
@@ -47,4 +50,4 @@ export interface MarketFrame {
   };
 }
 
-export const FEATURE_ENGINE_VERSION = 'market-frame-polars-v1';
+export const FEATURE_ENGINE_VERSION = 'market-frame-polars-v3-open-return-funding';

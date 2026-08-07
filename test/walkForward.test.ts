@@ -72,4 +72,8 @@ test('动态组合只从生效后的 selection 开仓，并保留 selection 归�
   assert.ok(result.trades.length > 0);
   assert.ok(result.trades.every((trade) => trade.entryTimestamp > 120 * HOUR));
   assert.ok(result.trades.every((trade) => trade.selectionId === 'selection-1' && trade.selectionRank === 1 && trade.researchRunId === 'research-1'));
+  assert.equal(result.selectedPairCount, 1);
+  assert.ok((result.signalEvaluatedCount ?? 0) > 0);
+  assert.ok((result.signalTriggeredCount ?? 0) > 0);
+  assert.equal(result.openedPairCount, result.closedTradeCount);
 });

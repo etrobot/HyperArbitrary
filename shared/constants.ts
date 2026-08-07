@@ -2,8 +2,8 @@ export const APP_NAME = 'HyperArbitrary';
 export const APP_VERSION = '0.1.0';
 
 /** Result/cache namespaces. Bump strategy when statistical or trading semantics change. */
-export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v2';
-export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v5';
+export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v4-ranked-pairs';
+export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v6-ranked-selection';
 
 export const DEFAULT_PORT = 8000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 60_000;

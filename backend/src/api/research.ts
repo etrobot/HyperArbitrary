@@ -12,8 +12,7 @@ import { runInWorker } from '../services/workerRunner.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 import { requiredBacktestBars } from '../backtest/requirements.js';
 import { structuredLog } from '../util/structuredLog.js';
-
-const FEATURE_ENGINE_VERSION = 'market-frame-polars-v1';
+import { FEATURE_ENGINE_VERSION } from '../frames/types.js';
 
 function bodyObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
@@ -133,6 +132,10 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
     } catch (error) { return next(error); }
   });
 
+  router.get('/runs/latest', (_request, response) => {
+    return response.json(researchRepo?.latestCompleted() ?? null);
+  });
+
   router.get('/runs/:id', async (request, response, next) => {
     try {
       const repo = researchRepo;
@@ -234,6 +237,10 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
       if (!backtestRepo || !backtestRepo.cancel(id)) return response.status(404).json({ detail: '回测运行不存在或已结束' });
       return response.json({ id, status: 'cancelled' });
     } catch (error) { return next(error); }
+  });
+
+  router.get('/runs/latest', (_request, response) => {
+    return response.json(backtestRepo?.latestCompleted() ?? null);
   });
 
   router.get('/runs/:id', async (request, response, next) => {

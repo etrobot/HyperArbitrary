@@ -32,6 +32,7 @@ import { WalkForwardRepository } from '../repositories/walkForward.js';
 import type { ResearchRunTaskRepository } from '../repositories/runs.js';
 import { runInWorker } from './workerRunner.js';
 import { structuredLog } from '../util/structuredLog.js';
+import { FEATURE_ENGINE_VERSION } from '../frames/types.js';
 import { AssetCtxArchiveProvider } from './assetCtxArchive.js';
 
 const DAY_MS = 24 * HOUR_MS;
@@ -126,6 +127,7 @@ export class WalkForwardManager {
 
   get(id: string): WalkForwardRunView | null { return this.repository.get(id); }
   latestActive(): WalkForwardRunView | null { return this.repository.latestActive(); }
+  latest(): WalkForwardRunView | null { return this.repository.latest(); }
   selections(id: string): DailyPairSelectionSnapshot[] { return this.repository.selections(id); }
   universes(id: string): DailyMarketUniverseSnapshot[] { return this.repository.universes(id); }
 
@@ -339,6 +341,7 @@ export class WalkForwardManager {
       rollingOptions,
       datasetVersion: coverage.datasetVersion,
       strategyVersion,
+      featureEngineVersion: FEATURE_ENGINE_VERSION,
       trendConfigVersion: TREND_CONFIG_VERSION,
     });
     let researchRunId: string | null = null;
@@ -365,12 +368,17 @@ export class WalkForwardManager {
     }
     this.assertActive(runId, signal);
     const pairs = [...researchResult.pairs]
-      .filter((pair) => pair.foldsSelected === undefined || pair.foldsTotal === undefined || pair.foldsSelected > 0)
-      .sort((a, b) => b.score - a.score || (b.selectionRate ?? 0) - (a.selectionRate ?? 0) || b.validationLagEdge - a.validationLagEdge || a.pairId.localeCompare(b.pairId))
+      .sort((a, b) => b.score - a.score
+        || Number(b.statisticallyValidated) - Number(a.statisticallyValidated)
+        || (b.selectionRate ?? 0) - (a.selectionRate ?? 0)
+        || b.validationLagEdge - a.validationLagEdge
+        || a.pairId.localeCompare(b.pairId))
       .slice(0, request.topPairsPerDay);
-    structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_completed', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseId: universe.id, researchRunId, requestedSymbolCount: universe.symbols.length, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, hypothesisCount: researchResult.summary.hypothesisCount, fdrPassedCount: researchResult.summary.fdrPassedCount, permutationPassedCount: researchResult.summary.permutationPassedCount ?? 0, stableCandidateCount: researchResult.summary.stableCandidateCount ?? researchResult.pairs.length, selectedPairCount: pairs.length, dataCutoff: decisionTime });
+    const observationCount = pairs.filter((pair) => pair.statisticallyValidated !== true).length;
+    if (observationCount) warnings.push(`Top ${pairs.length} 中有 ${observationCount} 个配对尚未达到严格跨折统计确认；已保留连续评分与排序状态用于 walk-forward 回测`);
+    structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_completed', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseId: universe.id, researchRunId, requestedSymbolCount: universe.symbols.length, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, hypothesisCount: researchResult.summary.hypothesisCount, fdrPassedCount: researchResult.summary.fdrPassedCount, permutationPassedCount: researchResult.summary.permutationPassedCount ?? 0, validationPassedCount: researchResult.summary.validationPassedCount ?? 0, symbolCount: researchResult.summary.symbolCount ?? readySymbols.length, orderedPairCount: researchResult.summary.orderedPairCount ?? readySymbols.length * Math.max(0, readySymbols.length - 1), pairAxisBuiltCount: researchResult.summary.pairAxisBuiltCount ?? 0, pairAxisRejectedByOverlap: researchResult.summary.pairAxisRejectedByOverlap ?? 0, pairAxisSampleMin: researchResult.summary.pairAxisSampleMin ?? 0, pairAxisSampleMedian: researchResult.summary.pairAxisSampleMedian ?? 0, pairAxisSampleMax: researchResult.summary.pairAxisSampleMax ?? 0, stableCandidateCount: researchResult.summary.stableCandidateCount ?? researchResult.pairs.length, selectedPairCount: pairs.length, dataCutoff: decisionTime });
     if (!pairs.length) {
-      return empty('empty', [...warnings, '研究完成但没有通过稳定性筛选的候选'], { researchRunId, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, datasetVersion: coverage.datasetVersion });
+      return empty('empty', [...warnings, '研究完成但没有可评分配对：共同样本不足或 pair axis 为空'], { researchRunId, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, datasetVersion: coverage.datasetVersion });
     }
     const selected = pairs.map((pair, index) => ({
       selectionId: `${runId}:${decisionTime}:${pair.pairId}`,
@@ -413,17 +421,19 @@ export class WalkForwardManager {
       const options: RollingResearchOptions = request.rollingOptions ?? {};
       const researchConfig: ResearchConfig = { ...DEFAULT_RESEARCH_CONFIG, ...(request.researchConfig ?? {}) };
       const requiredBars = requiredResearchBars(researchConfig, options);
-      const dates = decisionCalendar(request.startTime, request.endTime);
+      // 日期控件的结束日按“包含该日”传入，常会落到未来的下一个 UTC 00:00。
+      // 所有研究、回补与交易统一裁到最近一个完整收盘小时，避免结果显示未来 cutoff。
+      const dataEndTime = Math.min(request.endTime, Math.floor(Date.now() / HOUR_MS) * HOUR_MS);
+      if (dataEndTime <= request.startTime) throw new Error('回测区间尚无完整收盘的 1h K 线');
+      if (dataEndTime < request.endTime) warnings.push(`请求结束时间包含尚未收盘时段，实际数据截止已对齐到 ${new Date(dataEndTime).toISOString()}`);
+      const dates = decisionCalendar(request.startTime, dataEndTime);
       if (!dates.length) throw new Error('回测区间没有 UTC 日决策点');
-      this.repository.addEvent(runId, 'decision_calendar_built', { requestedDays: dates.length, firstDecisionTime: dates[0], lastDecisionTime: dates.at(-1) });
+      this.repository.addEvent(runId, 'decision_calendar_built', { requestedDays: dates.length, firstDecisionTime: dates[0], lastDecisionTime: dates.at(-1), requestedEndTime: request.endTime, dataEndTime });
       const savedUniverses = new Map(this.repository.universes(runId).map((universe) => [universe.decisionTime, universe]));
       const savedSelections = new Map(this.repository.selections(runId).map((selection) => [selection.decisionTime, selection]));
       const plannedUniverses = new Map<number, DailyMarketUniverseSnapshot>();
       const symbolsToBackfill = new Set<string>();
       const readinessSymbols = new Set<string>();
-      // 日期控件按 UTC 日包含结束日，结束时间经常落在未来的下一个 00:00。
-      // 回补只能请求已经收盘的数据，否则每个已有市场都会被误判为 stale 并重复拉取。
-      const dataEndTime = Math.min(request.endTime, Math.floor(Date.now() / HOUR_MS) * HOUR_MS);
       let readiness: CandleReadiness | null = null;
       let excludedSymbols: PipelineExcludedSymbol[] = [];
       let backfillSummary: IngestSummary | null = null;
@@ -475,7 +485,7 @@ export class WalkForwardManager {
           this.repository.update(runId, { stage: 'data_readiness', progress: 0.02, readiness, excludedSymbols });
           backfillSummary = await this.ingest.backfillSymbols(symbols, {
             startTime: backfillStart,
-            endTime: request.endTime,
+            endTime: dataEndTime,
             minimumBars: requiredBars,
             ignorePreListingHistory: true,
             onSymbolCompleted: (_result, completed, total) => {
@@ -515,7 +525,7 @@ export class WalkForwardManager {
       for (let index = 0; index < dates.length; index += 1) {
         this.assertActive(runId, signal);
         const decisionTime = dates[index]!;
-        const effectiveUntil = dates[index + 1] ?? request.endTime;
+        const effectiveUntil = dates[index + 1] ?? dataEndTime;
         this.repository.update(runId, { stage: 'universe_build', progress: 0.05 + index / dates.length * 0.15 });
         const universe = plannedUniverses.get(decisionTime) ?? savedUniverses.get(decisionTime) ?? await this.buildUniverse(runId, decisionTime, request);
         if (!savedUniverses.has(decisionTime)) this.repository.saveUniverse(runId, universe);
@@ -546,16 +556,16 @@ export class WalkForwardManager {
       this.repository.addEvent(runId, 'daily_selection_frozen', { selectedPairCount: schedule.reduce((sum, selection) => sum + selection.pairs.length, 0), decisionDays: schedule.length });
       this.repository.update(runId, { stage: 'portfolio_backtest', progress: 0.78, warnings });
       const backtestStart = request.startTime - requiredBars * HOUR_MS;
-      const bars = this.history.candles(involvedSymbols, backtestStart, request.endTime);
+      const bars = this.history.candles(involvedSymbols, backtestStart, dataEndTime);
       const barsBySymbol = groupCandles(bars);
-      const series: BacktestSeries[] = involvedSymbols.map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [], funding: this.history.funding(symbol, backtestStart, request.endTime) }));
-      const datasetVersion = involvedSymbols.length ? computeCoverage({ rows: bars.map((bar) => ({ symbol: bar.symbol, timestamp: bar.timestamp, closeTimestamp: bar.closeTimestamp })), symbols: involvedSymbols, requestedStart: backtestStart, requestedEnd: request.endTime }).datasetVersion : null;
+      const series: BacktestSeries[] = involvedSymbols.map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [], funding: this.history.funding(symbol, backtestStart, dataEndTime) }));
+      const datasetVersion = involvedSymbols.length ? computeCoverage({ rows: bars.map((bar) => ({ symbol: bar.symbol, timestamp: bar.timestamp, closeTimestamp: bar.closeTimestamp })), symbols: involvedSymbols, requestedStart: backtestStart, requestedEnd: dataEndTime }).datasetVersion : null;
       let dynamicResult: WalkForwardBacktestResult;
       this.repository.addEvent(runId, 'dynamic_backtest_started', { symbolCount: involvedSymbols.length, decisionDays: schedule.length });
       if (!involvedSymbols.length) {
-        dynamicResult = runDynamicPortfolioBacktest({ schedule, series: [], config: request.backtestConfig, startTime: request.startTime, endTime: request.endTime, datasetVersion, dataCutoff: request.endTime, strategyVersion: PORTFOLIO_STRATEGY_VERSION });
+        dynamicResult = runDynamicPortfolioBacktest({ schedule, series: [], config: request.backtestConfig, startTime: request.startTime, endTime: dataEndTime, datasetVersion, dataCutoff: dataEndTime, strategyVersion: PORTFOLIO_STRATEGY_VERSION });
       } else {
-        dynamicResult = await runInWorker('dynamicBacktestWorker', { schedule, series, config: request.backtestConfig ?? {}, startTime: request.startTime, endTime: request.endTime, datasetVersion, dataCutoff: request.endTime, strategyVersion: PORTFOLIO_STRATEGY_VERSION }, { signal, onProgress: (progress) => this.repository.update(runId, { progress: 0.78 + progress * 0.17, stage: 'portfolio_backtest' }) });
+        dynamicResult = await runInWorker('dynamicBacktestWorker', { schedule, series, config: request.backtestConfig ?? {}, startTime: request.startTime, endTime: dataEndTime, datasetVersion, dataCutoff: dataEndTime, strategyVersion: PORTFOLIO_STRATEGY_VERSION }, { signal, onProgress: (progress) => this.repository.update(runId, { progress: 0.78 + progress * 0.17, stage: 'portfolio_backtest' }) });
       }
       dynamicResult.universes = this.repository.universes(runId);
       dynamicResult.marketUniverseMode = request.marketUniverseMode;
@@ -572,7 +582,7 @@ export class WalkForwardManager {
       }
       this.repository.update(runId, { status: failedDays ? 'partial_failed' : 'completed', stage: 'completed', progress: 1, result: dynamicResult, warnings: [...warnings, ...dynamicResult.warnings] });
       this.repository.addEvent(runId, 'dynamic_backtest_completed', { selectedPairCount: schedule.reduce((sum, selection) => sum + selection.pairs.length, 0), tradeCount: dynamicResult.trades.length, failedDays });
-      structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'walk_forward_completed', operation: 'walkForward', walkForwardRunId: runId, durationMs: 0, selectedPairCount: dynamicResult.trades.length, dataCutoff: request.endTime });
+      structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'walk_forward_completed', operation: 'walkForward', walkForwardRunId: runId, durationMs: 0, selectedPairCount: dynamicResult.selectedPairCount, dataCutoff: dataEndTime });
     } catch (error) {
       if (!signal.aborted) {
         const message = error instanceof Error ? error.message : String(error);

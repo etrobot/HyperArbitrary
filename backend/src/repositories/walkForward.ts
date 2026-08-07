@@ -119,6 +119,12 @@ export class WalkForwardRepository {
     return row?.id ? this.get(row.id) : null;
   }
 
+  /** 最近一次任务（含已完成结果），用于服务重启后恢复 UI。 */
+  latest(): WalkForwardRunView | null {
+    const row = this.database.db.prepare('SELECT id FROM walk_forward_backtest_runs ORDER BY created_at DESC LIMIT 1').get() as { id?: string } | undefined;
+    return row?.id ? this.get(row.id) : null;
+  }
+
   update(id: string, patch: {
     status?: WalkForwardStatus;
     stage?: WalkForwardStage;

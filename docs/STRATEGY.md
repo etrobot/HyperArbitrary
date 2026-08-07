@@ -31,20 +31,14 @@
 r_t = ln(close_t / close_(t-1))
 ```
 
-为降低共同市场上涨造成的伪 Lead-Lag，使用 BTC 市场因子进行残差化：
+默认 Lead-Lag 研究只使用两条腿各自的原始 log return。BTC 是普通候选标的，可以作为 leader 或 follower，但不是所有非 BTC 配对的全局因子：
 
-```text
-r_residual_i = r_i - beta_i,BTC * r_BTC
-```
+- 每个有序配对只对齐 leader 与 follower 共同存在的已收盘时间点；
+- 不读取 BTC 时间轴来筛选其他配对；
+- 不对默认研究收益做 BTC 残差化；
+- 所有默认研究结果统一记录 `return_basis = raw`，排行可以直接比较。
 
-**残差化口径必须对 Lead-Lag 双方一致。** 残差化用同期 BTC 收益回归，会系统性压低任何配对与 BTC 的同步相关。若对 `leader = BTC` 的配对沿用残差化序列，第 4 节的 `synchronousCorrelation` 会被人为压低，`lagEdge = |lagged| - |sync|` 被人为抬高，BTC 领先的配对将无条件占据榜首。因此：
-
-- `leader != BTC`：leader 与 follower **都**使用残差收益。
-- `leader == BTC`：leader 与 follower **都**使用原始收益，不做残差化。
-
-两种口径下的评分不可直接比较，必须在配对记录中保存 `return_basis`（`residual` 或 `raw`），排行时分组归一化。
-
-没有足够 BTC 历史时，退回原始收益并降低评分置信度。
+如果未来需要市场中性残差研究，必须作为显式的独立 factor model 配置，不能由市场池中是否恰好存在 BTC 隐式启用。
 
 ## 4. Lead-Lag 发现
 
@@ -115,7 +109,7 @@ r_residual_i = r_i - beta_i,BTC * r_BTC
 | 当前信号质量 | 15 | 冲击 z-score、预计响应缺口、信号新鲜度 |
 | 风险调整 | 10 | funding、波动、最大杠杆和趋势环境 |
 
-评分必须同时保留原始指标，不能只显示一个黑箱分数。样本数不足时使用收缩因子降低分数，不能让少量交易占据榜首。不同 `return_basis`（见第 3 节）的配对分组归一化后再合并展示。
+评分必须同时保留原始指标，不能只显示一个黑箱分数。样本数不足时使用收缩因子降低分数，不能让少量交易占据榜首。默认所有配对都是同一 `return_basis = raw` 口径，可直接合并排行。
 
 ## 7. 回测规则
 
@@ -134,10 +128,10 @@ r_residual_i = r_i - beta_i,BTC * r_BTC
 
 ### 7.3 止盈止损
 
-固定 3% / 2% 阈值不适用于 beta 中性价差。BTC/ETH 这类高相关配对的 1h 残差价差波动率约 0.3%/bar，12 个 bar 的 1σ 区间约 1.0%，3% 止盈几乎只能靠超时平仓退出；中小市值配对的波动率则高出数倍，2% 止损会被噪声反复触发。因此止盈止损以**价差波动率**为基准：
+固定 3% / 2% 阈值不适用于 beta 中性价差。BTC/ETH 这类高相关配对的 1h beta 中性价差波动率约 0.3%/bar，12 个 bar 的 1σ 区间约 1.0%，3% 止盈几乎只能靠超时平仓退出；中小市值配对的波动率则高出数倍，2% 止损会被噪声反复触发。因此止盈止损以**价差波动率**为基准：
 
 ```text
-sigma_spread = 配对残差价差在回看窗内的每 bar 标准差
+sigma_spread = 配对 beta 中性价差在回看窗内的每 bar 标准差
 takeProfit = k_tp * sigma_spread * sqrt(maxHoldBars)     默认 k_tp = 2.0
 stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)     默认 k_sl = 2.5
 ```

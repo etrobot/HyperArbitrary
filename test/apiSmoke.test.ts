@@ -44,6 +44,15 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     assert.equal(latestPipeline.status, 200);
     assert.equal(await latestPipeline.json(), null);
 
+    const [latestResearch, latestBacktest] = await Promise.all([
+      fetch(`${base}/api/research/runs/latest`),
+      fetch(`${base}/api/backtest/runs/latest`),
+    ]);
+    assert.equal(latestResearch.status, 200);
+    assert.equal(latestBacktest.status, 200);
+    assert.equal(await latestResearch.json(), null);
+    assert.equal(await latestBacktest.json(), null);
+
     const coverage = await fetch(`${base}/api/data/coverage?days=7`);
     // 无市场数据时返回 500（无快照），而不是进程崩溃；健康检查仍可用。
     assert.ok([200, 500].includes(coverage.status));
@@ -76,6 +85,12 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     }
     assert.equal(final?.status, 'completed');
     assert.equal(final?.result?.selections?.length, 2);
+    const latestWalkForward = await fetch(`${base}/api/walk-forward-backtest/runs/latest`);
+    assert.equal(latestWalkForward.status, 200);
+    const restored = await latestWalkForward.json() as { id?: string; status?: string; result?: { selections?: unknown[] } };
+    assert.equal(restored.id, created.id);
+    assert.equal(restored.status, 'completed');
+    assert.equal(restored.result?.selections?.length, 2);
     const universes = await fetch(`${base}/api/walk-forward-backtest/runs/${created.id}/universes`);
     assert.equal(universes.status, 200);
   });

@@ -31,6 +31,14 @@ export class DatabaseClient {
     this.db.exec('PRAGMA busy_timeout = 8000');
     this.db.exec(SCHEMA_SQL);
     this.migrateSchema();
+    // Run-task indexes reference columns added by the v3 -> v4 migration.
+    // Create them only after schema migration so an old database can start.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS research_runs_latest_idx
+        ON research_runs(status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS backtest_runs_latest_idx
+        ON backtest_runs(status, created_at DESC);
+    `);
   }
 
   private migrateSchema(): void {

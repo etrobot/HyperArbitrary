@@ -15,9 +15,15 @@ market_snapshots / asset_context_snapshots
   fundingHistory                    candleSnapshot
         |                                 |
         v                                 v
-  funding_history                    hourly_bars
+  funding_rates                       candles
         |                                 |
-        +---------------> polars normalization -> backtest / paper trading
+        +----> nodejs-polars pivot / alignment
+                          |
+                          v
+        shared MarketFrame (open / close / return / funding / validity masks)
+                          |
+                          +----> Lead-Lag research
+                          +----> portfolio / walk-forward backtest
 ```
 
 **`meta` 与 `metaAndAssetCtxs` 不得分两次请求。** `metaAndAssetCtxs` 的第 0 元素已包含完整 `meta`（`universe`、`marginTables`、`collateralToken`），而 `universe` 与 `assetCtxs` 只靠**数组下标**对齐。分两次请求时，若期间发生上架或下架，两份 universe 长度不一致，行情会静默错配到错误的合约上。
@@ -166,7 +172,7 @@ Hyperliquid Info API 的限额按返回数据量计权重，回补客户端使�
 配对记录至少包含：
 
 - `leader_symbol`、`follower_symbol`、`lag_bars`
-- `return_basis`（`residual` 或 `raw`，见 `STRATEGY.md` 第 3 节）
+- `return_basis`（默认固定为 `raw`；见 `STRATEGY.md` 第 3 节）
 - `relationship_sign`、`beta`
 - `shape_similarity`、`lagged_correlation`、`synchronous_correlation`
 - `lag_edge`、`directional_accuracy`
@@ -175,18 +181,20 @@ Hyperliquid Info API 的限额按返回数据量计权重，回补客户端使�
 - `discovery_score`、`execution_score`、`score`
 - `signal`、`quality`、`created_at`
 
-### `backtest_runs` 与 `backtest_results`
+### `research_runs` 与 `backtest_runs`
 
-回测任务与结果分离保存。
+研究和静态组合回测的任务元数据与完整结果都保存在各自的 run 表中，不依赖进程内存：
 
-- `backtest_runs`：配置 JSON、状态、进度、数据截止时间、市场池版本、算法版本。
-- `backtest_results`：按 `config_key` 唯一缓存完整结果 JSON。
+- `config_json` 保存完整请求配置；研究任务也会保留本次可用序列与 readiness 输入，便于审计。
+- `result_json` 保存完整研究或回测结果。研究结果包括候选配对、fold、统计漏斗和版本；回测结果包括 summary、equity curve、drawdown、regime breakdown、pair attribution 和 trades。
+- `status`、`progress`、`stage`、`error` 保存任务生命周期。
+- `data_cutoff`、`dataset_version`、`strategy_version` 与 `cache_key` 保存可复现性和缓存边界。
 
-结果 JSON 包含 summary、equity curve、drawdown、regime breakdown、pair attribution 和 trades。
+`research_runs_latest_idx` 与 `backtest_runs_latest_idx` 按 `(status, created_at DESC)` 支持快速恢复最近一次已完成结果。`GET /api/research/runs/latest` 和 `GET /api/backtest/runs/latest` 只返回 `status = completed` 且结果非空的最近任务，因此新的失败或未完成任务不会遮蔽上一次成功结果。SQLite 关闭并重新打开后，配置与结果会从 JSON 列重新解析，前端启动时据此恢复上一次研究和回测视图。
 
 ### 模拟交易表
 
-`SCHEMA_VERSION = 6`，所有表均带有外键级联与唯一约束，只由 paper trading 服务写入，回测不碰这几张表。v4 为研究/回测任务补齐状态、进度和版本字段，v6 为研究、回测和寻优任务补齐可查询的执行阶段；旧的 v5 本地库会在启动时就地补齐 `stage` 列。
+当前 `SCHEMA_VERSION = 10`。paper 表均带有外键级联与唯一约束，只由 paper trading 服务写入，回测不碰这几张表。v4 为研究/回测任务补齐状态、进度和版本字段，v6 为研究、回测和寻优任务补齐可查询的执行阶段，v7 增加 pipeline，v8-v10 增加并扩展动态 walk-forward 回测与审计结构；支持的旧版本会在启动时就地迁移。
 
 | 表 | 主键 / 唯一 | 核心字段 | 作用 |
 | --- | --- | --- | --- |

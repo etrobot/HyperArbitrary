@@ -8,6 +8,7 @@
  */
 import {
   PORTFOLIO_STRATEGY_VERSION,
+  RESEARCH_STRATEGY_VERSION,
   TREND_CONFIG_VERSION,
   HOUR_MS,
 } from '../../../shared/constants.js';
@@ -26,7 +27,7 @@ import type {
 } from '../../../shared/types.js';
 import { trendFilterAllows } from '../features/trend.js';
 import { computePortfolioMetrics } from './metrics.js';
-import { type BacktestContext, getBacktestPairFeatures, pairTrendAdjustmentFor, trendProfileFromContext, executionPriceFromContext, markPriceFromContext } from './context.js';
+import { BACKTEST_FEATURE_ENGINE_VERSION, type BacktestContext, getBacktestPairFeatures, pairTrendAdjustmentFor, trendProfileFromContext, executionPriceFromContext, markPriceFromContext } from './context.js';
 import { getBacktestContext } from './contextCache.js';
 import type { BacktestSeries } from './portfolioEngine.js';
 import {
@@ -168,10 +169,21 @@ function baseResult(input: {
     dailySelectionStats: { requestedDays: input.selections.length, readyDays: 0, emptyDays: 0, unavailableDays: 0, failedDays: 0, uniquePairs: 0, turnover: 0 },
     survivorBias: input.selections.some((selection) => selection.warnings.some((warning) => warning.includes('survivor'))),
     marketUniverseMode: 'candle_notional_24h',
-    researchStrategyVersion: 'lead-lag-research-v2',
+    researchStrategyVersion: RESEARCH_STRATEGY_VERSION,
     backtestStrategyVersion: input.strategyVersion ?? PORTFOLIO_STRATEGY_VERSION,
-    featureEngineVersion: 'backtest-context-v1',
+    featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION,
     fallbackPolicy: 'strict',
+    selectedPairCount: input.selections.reduce((sum, selection) => sum + selection.pairs.length, 0),
+    signalEvaluatedCount: 0,
+    signalTriggeredCount: 0,
+    skippedNoShock: 0,
+    skippedResponseCompleted: 0,
+    skippedCostFloor: 0,
+    skippedPositionLimit: 0,
+    skippedSymbolExposure: 0,
+    skippedInsufficientMargin: 0,
+    openedPairCount: 0,
+    closedTradeCount: 0,
   };
 }
 
@@ -227,7 +239,16 @@ export function runDynamicPortfolioBacktest(input: {
   const fundingBySymbol = context.fundingBySymbol;
   const globalTimestamps = context.timestamps.filter((timestamp) => timestamp >= input.startTime && timestamp < input.endTime);
   if (!globalTimestamps.length) {
-    result.warnings.push('动态回测区间没有可用的 1h K 线');
+    const selectedPairCount = schedule.reduce((sum, selection) => sum + selection.pairs.length, 0);
+    if (!selectedPairCount) {
+      result.warnings.push('每日研究没有产生可评分配对，因此未启动动态组合回测');
+    } else if (!context.timestamps.length) {
+      result.warnings.push(`已选择 ${selectedPairCount} 个配对，但入选标的没有加载到可用的 1h K 线`);
+    } else {
+      const first = context.timestamps[0];
+      const last = context.timestamps.at(-1);
+      result.warnings.push(`1h K 线与动态回测区间不重叠：requested=[${new Date(input.startTime).toISOString()}, ${new Date(input.endTime).toISOString()})，available=[${first === undefined ? '—' : new Date(first).toISOString()}, ${last === undefined ? '—' : new Date(last).toISOString()}]`);
+    }
     return result;
   }
 
@@ -318,6 +339,7 @@ export function runDynamicPortfolioBacktest(input: {
         entrySlippage: entry.entrySlippage,
         funding: 0,
       });
+      result.openedPairCount = (result.openedPairCount ?? 0) + 1;
       cash -= entry.entryFee + entry.entrySlippage;
     }
     pendingForNext = [];
@@ -420,9 +442,13 @@ export function runDynamicPortfolioBacktest(input: {
           const runtime = runtimeBySelection.get(selected.selectionId);
           if (!runtime) continue;
           const key = pairKey(runtime.pair);
-          if (openKeys.has(key) || pendingKeys.has(key)) continue;
+          if (openKeys.has(key) || pendingKeys.has(key)) {
+            result.skippedResponseCompleted = (result.skippedResponseCompleted ?? 0) + 1;
+            continue;
+          }
           const localIndex = runtime.signalFeatures.localIndexByGlobal[globalIndex] ?? -1;
           if (localIndex < 0) continue;
+          result.signalEvaluatedCount = (result.signalEvaluatedCount ?? 0) + 1;
           const signal = evaluateShockSignal({
             leaderReturns: runtime.signalFeatures.leaderReturns,
             index: localIndex,
@@ -430,7 +456,11 @@ export function runDynamicPortfolioBacktest(input: {
             relationSign: runtime.pair.relationSign,
             precomputedVolatility: runtime.signalFeatures.signalVolatility[localIndex],
           });
-          if (!signal.triggered) continue;
+          if (!signal.triggered) {
+            result.skippedNoShock = (result.skippedNoShock ?? 0) + 1;
+            continue;
+          }
+          result.signalTriggeredCount = (result.signalTriggeredCount ?? 0) + 1;
           const trendAdj = pairTrendAdjustmentFor(context, runtime.signalFeatures, runtime.pair.relationSign, globalIndex);
           const follower = trendsAt(runtime.pair.follower, timestamp);
           if (config.trendFilter !== 'off' && (!follower || !trendFilterAllows({ profile: follower, mode: config.trendFilter }))) {
@@ -441,6 +471,7 @@ export function runDynamicPortfolioBacktest(input: {
           const costPct = 4 * config.feeRate + 2 * (config.slippageBps / 10_000);
           if (expectedReturnPct < config.costFloorMultiple * costPct) {
             skipReasons.cost_floor = (skipReasons.cost_floor ?? 0) + 1;
+            result.skippedCostFloor = (result.skippedCostFloor ?? 0) + 1;
             continue;
           }
           ranked.push({ runtime, trendAdj });
@@ -452,6 +483,7 @@ export function runDynamicPortfolioBacktest(input: {
           const runtime = item.runtime;
           if (open.length + pendingForNext.length >= config.maxPositions) {
             skipReasons.max_positions = (skipReasons.max_positions ?? 0) + 1;
+            result.skippedPositionLimit = (result.skippedPositionLimit ?? 0) + 1;
             continue;
           }
           const notional = equityNow * config.positionPct;
@@ -461,6 +493,7 @@ export function runDynamicPortfolioBacktest(input: {
           const entrySlippage = slippageCost(notional);
           if (cash - pendingExecutionCosts - margin - entryFee - entrySlippage < 0) {
             skipReasons.insufficient_cash = (skipReasons.insufficient_cash ?? 0) + 1;
+            result.skippedInsufficientMargin = (result.skippedInsufficientMargin ?? 0) + 1;
             continue;
           }
           if ((grossNotional + notional) / equityNow > config.grossNotionalPct) {
@@ -472,6 +505,7 @@ export function runDynamicPortfolioBacktest(input: {
             || Math.abs(net[runtime.leaderSymbolIndex]! + split.leaderNotional * runtime.leaderDirection) > config.maxSymbolExposurePct * equityNow
             || Math.abs(net[runtime.followerSymbolIndex]! + split.followerNotional * runtime.followerDirection) > config.maxSymbolExposurePct * equityNow) {
             skipReasons.symbol_exposure = (skipReasons.symbol_exposure ?? 0) + 1;
+            result.skippedSymbolExposure = (result.skippedSymbolExposure ?? 0) + 1;
             continue;
           }
           const leaderIndex = runtime.leaderSymbolIndex;
@@ -532,6 +566,7 @@ export function runDynamicPortfolioBacktest(input: {
   result.metrics = metrics;
   result.equity = equity;
   result.trades = trades.sort((a, b) => a.entryTimestamp - b.entryTimestamp || a.exitTimestamp - b.exitTimestamp);
+  result.closedTradeCount = result.trades.length;
   result.exitReasons = exitReasons;
   result.pairContributions = [...pairAgg.values()].sort((a, b) => b.pnl - a.pnl);
   result.trendContributions = [...trendAgg.values()].sort((a, b) => b.pnl - a.pnl);

@@ -11,12 +11,12 @@ export interface ResearchMatrix {
   width: number;
 }
 
-export function buildResearchMatrix(series: ResearchSeries[], options?: { lookbackBars?: number; dataCutoff?: number; datasetVersion?: string | null; profile?: (stage: string, durationMs: number) => void }): ResearchMatrix {
+export function buildResearchMatrix(series: ResearchSeries[], options?: { lookbackBars?: number; pairLocalLookback?: boolean; dataCutoff?: number; datasetVersion?: string | null; profile?: (stage: string, durationMs: number) => void }): ResearchMatrix {
   const candles: CandleBar[] = series.flatMap((item) => item.bars);
   // dataCutoff is the exclusive end of the observation window, matching the
   // repository/API [startTime, endTime) contract.
   const frameStarted = performance.now();
-  const frame = buildMarketFrame({ candles, endTime: options?.dataCutoff, dataCutoff: options?.dataCutoff, datasetVersion: options?.datasetVersion });
+  const frame = buildMarketFrame({ candles, endTime: options?.dataCutoff, dataCutoff: options?.dataCutoff, datasetVersion: options?.datasetVersion, includeOpen: false });
   options?.profile?.('frameBuild', performance.now() - frameStarted);
   const validTimestamps: number[] = [];
   for (let index = 0; index < frame.timestamps.length; index += 1) {
@@ -30,7 +30,14 @@ export function buildResearchMatrix(series: ResearchSeries[], options?: { lookba
     }
     if (anyValid) validTimestamps.push(frame.timestamps[index]!);
   }
-  const selected = options?.lookbackBars ? validTimestamps.slice(-options.lookbackBars) : validTimestamps;
+  // Pair axes apply their own lookback after leader/follower overlap is known.
+  // Keeping the full cutoff-filtered timestamp context prevents an unrelated
+  // symbol from changing another pair's selected tail.
+  const selected = options?.pairLocalLookback
+    ? validTimestamps
+    : options?.lookbackBars
+      ? validTimestamps.slice(-options.lookbackBars)
+      : validTimestamps;
   const frameIndex = new Map(frame.timestamps.map((timestamp, index) => [timestamp, index]));
   const selectedIndexes = selected.map((timestamp) => frameIndex.get(timestamp)!);
   const values = new Float64Array(frame.symbols.length * selected.length);

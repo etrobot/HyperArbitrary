@@ -6,7 +6,7 @@ import { pairBeta } from './signals/leadLag.js';
 import { structuredLog } from '../util/structuredLog.js';
 import { HOUR_MS } from '../../../shared/constants.js';
 
-export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-v1';
+export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-polars-v2';
 
 export interface BacktestContext {
   readonly symbols: string[];
@@ -52,13 +52,12 @@ export function buildBacktestContext(input: {
   const cutoff = input.dataCutoff ?? Number.POSITIVE_INFINITY;
   const normalizedInputSeries = input.series.map((series) => ({
     ...series,
-    bars: series.bars.filter((bar) => bar.timestamp < cutoff && bar.closeTimestamp <= cutoff),
+    bars: series.bars.filter((bar) => bar.timestamp < cutoff && bar.closeTimestamp < cutoff),
     funding: (series.funding ?? []).filter((row) => row.timestamp < cutoff),
   }));
   const seriesBySymbol = new Map<string, BacktestSeries>();
   const barsBySymbol = new Map<string, Map<number, CandleBar>>();
   const fundingBySymbol = new Map<string, Map<number, number>>();
-  const timestampSet = new Set<number>();
   for (const series of normalizedInputSeries) {
     if (seriesBySymbol.has(series.symbol)) throw new Error(`回测 series 存在重复 symbol: ${series.symbol}`);
     const bars = [...series.bars].sort((a, b) => a.timestamp - b.timestamp);
@@ -66,7 +65,6 @@ export function buildBacktestContext(input: {
     for (const bar of bars) {
       if (barMap.has(bar.timestamp)) throw new Error(`回测 candles 存在重复时间点: ${series.symbol}@${bar.timestamp}`);
       barMap.set(bar.timestamp, bar);
-      timestampSet.add(bar.timestamp);
     }
     const fundingMap = new Map<number, number>();
     for (const row of series.funding ?? []) {
@@ -78,8 +76,6 @@ export function buildBacktestContext(input: {
     barsBySymbol.set(series.symbol, barMap);
     fundingBySymbol.set(series.symbol, fundingMap);
   }
-  const timestamps = [...timestampSet].sort((a, b) => a - b);
-  const timestampIndex = new Map(timestamps.map((timestamp, index) => [timestamp, index]));
   const marketFrame = buildMarketFrame({
     candles: normalizedInputSeries.flatMap((series) => series.bars),
     funding: normalizedInputSeries.flatMap((series) => series.funding ?? []),
@@ -87,28 +83,27 @@ export function buildBacktestContext(input: {
     dataCutoff: input.dataCutoff,
     includeRolling: false,
   });
+  const timestamps = marketFrame.timestamps;
+  const timestampIndex = new Map(timestamps.map((timestamp, index) => [timestamp, index]));
   const closeBySymbol = new Map<string, Float64Array>();
   const closeValidBySymbol = new Map<string, Uint8Array>();
   const openBySymbol = new Map<string, Float64Array>();
   const openValidBySymbol = new Map<string, Uint8Array>();
   for (const symbol of seriesBySymbol.keys()) {
-    const close = new Float64Array(timestamps.length);
-    const valid = new Uint8Array(timestamps.length);
-    const open = new Float64Array(timestamps.length);
-    const openValid = new Uint8Array(timestamps.length);
-    const bars = barsBySymbol.get(symbol)!;
-    for (let i = 0; i < timestamps.length; i += 1) {
-      const bar = bars.get(timestamps[i]!);
-      if (bar && Number.isFinite(bar.close) && bar.close > 0) {
-        close[i] = bar.close;
-        valid[i] = 1;
-      }
-      if (bar && Number.isFinite(bar.open) && bar.open > 0) { open[i] = bar.open; openValid[i] = 1; }
+    const frameSymbolIndex = marketFrame.symbolIndex.get(symbol);
+    if (frameSymbolIndex === undefined) {
+      closeBySymbol.set(symbol, new Float64Array(timestamps.length));
+      closeValidBySymbol.set(symbol, new Uint8Array(timestamps.length));
+      openBySymbol.set(symbol, new Float64Array(timestamps.length));
+      openValidBySymbol.set(symbol, new Uint8Array(timestamps.length));
+      continue;
     }
-    closeBySymbol.set(symbol, close);
-    closeValidBySymbol.set(symbol, valid);
-    openBySymbol.set(symbol, open);
-    openValidBySymbol.set(symbol, openValid);
+    const start = frameSymbolIndex * timestamps.length;
+    const end = start + timestamps.length;
+    closeBySymbol.set(symbol, marketFrame.close.subarray(start, end));
+    closeValidBySymbol.set(symbol, marketFrame.closeValid.subarray(start, end));
+    openBySymbol.set(symbol, marketFrame.open.subarray(start, end));
+    openValidBySymbol.set(symbol, marketFrame.openValid.subarray(start, end));
   }
   const result = {
     symbols: [...seriesBySymbol.keys()].sort(),
@@ -185,44 +180,22 @@ export function getBacktestPairFeatures(context: BacktestContext, pair: PairRese
     structuredLog({ level: 'debug', module: 'backtestContext', stage: 'pair_feature_cache_hit', operation: 'backtestContext', pairCount: 1, datasetVersion: context.datasetVersion, dataCutoff: context.dataCutoff, featureEngineVersion: context.featureEngineVersion, cacheHit: true });
     return cached;
   }
-  const leaderBars = context.barsBySymbol.get(pair.leader);
-  const followerBars = context.barsBySymbol.get(pair.follower);
-  if (!leaderBars || !followerBars) return null;
-  const global: number[] = [];
-  for (let i = 0; i < context.timestamps.length; i += 1) {
-    const timestamp = context.timestamps[i]!;
-    if (timestamp >= featureEnd) break;
-    const leader = leaderBars.get(timestamp);
-    const follower = followerBars.get(timestamp);
-    if (leader && follower
-      && Number.isFinite(leader.close) && leader.close > 0
-      && Number.isFinite(follower.close) && follower.close > 0) global.push(i);
-  }
-  if (global.length < 2) return null;
+  const leaderIndex = context.marketFrame.symbolIndex.get(pair.leader);
+  const followerIndex = context.marketFrame.symbolIndex.get(pair.follower);
+  if (leaderIndex === undefined || followerIndex === undefined) return null;
   const returnGlobal: number[] = [];
   const leaderReturnValues: number[] = [];
   const followerReturnValues: number[] = [];
-  for (let i = 1; i < global.length; i += 1) {
-    const previous = global[i - 1]!;
-    const current = global[i]!;
-    const previousTimestamp = context.timestamps[previous]!;
-    const timestamp = context.timestamps[current]!;
-    // A missing hourly bar is a hard boundary. Never turn a multi-hour price
-    // change into a one-bar return, and let the signal volatility restart
-    // after the gap.
-    if (timestamp - previousTimestamp !== HOUR_MS) {
-      continue;
-    }
-    const previousLeader = leaderBars.get(previousTimestamp)!.close;
-    const currentLeader = leaderBars.get(timestamp)!.close;
-    const previousFollower = followerBars.get(previousTimestamp)!.close;
-    const currentFollower = followerBars.get(timestamp)!.close;
-    if (!(previousLeader > 0 && currentLeader > 0 && previousFollower > 0 && currentFollower > 0)) {
-      continue;
-    }
-    returnGlobal.push(current);
-    leaderReturnValues.push(Math.log(currentLeader / previousLeader));
-    followerReturnValues.push(Math.log(currentFollower / previousFollower));
+  const width = context.timestamps.length;
+  for (let i = 0; i < context.timestamps.length; i += 1) {
+    const timestamp = context.timestamps[i]!;
+    if (timestamp >= featureEnd) break;
+    const leaderOffset = leaderIndex * width + i;
+    const followerOffset = followerIndex * width + i;
+    if (context.marketFrame.returnValid[leaderOffset] !== 1 || context.marketFrame.returnValid[followerOffset] !== 1) continue;
+    returnGlobal.push(i);
+    leaderReturnValues.push(context.marketFrame.returns[leaderOffset]!);
+    followerReturnValues.push(context.marketFrame.returns[followerOffset]!);
   }
   if (returnGlobal.length < 30) return null;
   const leaderReturns = Float64Array.from(leaderReturnValues);
@@ -271,7 +244,7 @@ export function getBacktestPairFeatures(context: BacktestContext, pair: PairRese
     trendAdjustmentByGlobal: new Float64Array(context.timestamps.length).fill(Number.NaN),
   };
   context.pairFeatures.set(`${key}\u0000${pair.relationSign}\u0000${featureEnd}`, features);
-  structuredLog({ level: 'debug', module: 'backtestContext', stage: 'pair_feature_build', operation: 'backtestContext', pairCount: 1, barCount: global.length, datasetVersion: context.datasetVersion, dataCutoff: context.dataCutoff, featureEngineVersion: context.featureEngineVersion, cacheHit: false });
+  structuredLog({ level: 'debug', module: 'backtestContext', stage: 'pair_feature_build', operation: 'backtestContext', pairCount: 1, barCount: returnGlobal.length, datasetVersion: context.datasetVersion, dataCutoff: context.dataCutoff, featureEngineVersion: context.featureEngineVersion, cacheHit: false });
   return features;
 }
 

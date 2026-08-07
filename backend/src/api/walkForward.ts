@@ -50,7 +50,7 @@ export function createWalkForwardRouter(manager: WalkForwardManager): Router {
     return response.json({ id, status: 'cancelled' });
   });
 
-  router.get('/runs/latest', (_request, response) => response.json(manager.latestActive()));
+  router.get('/runs/latest', (_request, response) => response.json(manager.latest()));
 
   router.get('/runs/:id', (request, response) => {
     const run = manager.get(request.params.id ?? '');

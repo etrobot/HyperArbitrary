@@ -36,7 +36,20 @@ export const createBackfillRun = (days = 210, symbols?: string[]) => request<Bac
 export const fetchBackfillRun = (id: string) => request<BackfillRun>(`/data/backfill/runs/${id}`);
 export const cancelBackfillRun = (id: string) => request<{ id: string; status: string }>(`/data/backfill/runs/${id}/cancel`, { method: 'POST' });
 interface TaskResponse<T> { id: string; cacheHit?: boolean; status?: string; result?: T }
-interface TaskState<T> { id: string; status: string; progress: number; result?: T; error?: string | null }
+export interface PersistedRun<T> {
+  id: string;
+  createdAt: number;
+  status: string;
+  progress: number;
+  dataCutoff?: number | null;
+  datasetVersion?: string | null;
+  strategyVersion?: string | null;
+  stage?: string | null;
+  error?: string | null;
+  config?: unknown;
+  result?: T;
+}
+interface TaskState<T> extends PersistedRun<T> {}
 function withCacheMetadata<T>(result: T, cacheHit: boolean): T {
   if (result && typeof result === 'object') return { ...(result as Record<string, unknown>), cacheHit } as T;
   return result;
@@ -54,10 +67,12 @@ export const runResearch = async (symbols: string[], config?: Record<string, unk
   const response = await request<TaskResponse<ResearchResult>>('/research/runs', { method: 'POST', body: JSON.stringify({ symbols, config, options: { folds: 3, trend: true } }) });
   return waitForRun(`/research/runs/${response.id}`, response);
 };
+export const fetchLatestResearchRun = () => request<PersistedRun<ResearchResult> | null>('/research/runs/latest');
 export const runBacktest = async (pair: PairResearchResult, config: Partial<PortfolioBacktestConfig> = {}) => {
   const response = await request<TaskResponse<PortfolioBacktestResult>>('/backtest/runs', { method: 'POST', body: JSON.stringify({ pairs: [pair], config }) });
   return waitForRun(`/backtest/runs/${response.id}`, response);
 };
+export const fetchLatestBacktestRun = () => request<PersistedRun<PortfolioBacktestResult> | null>('/backtest/runs/latest');
 export const createPipelineRun = (input: PipelineRunRequest) => request<{ id: string; status: string }>('/pipeline/runs', { method: 'POST', body: JSON.stringify(input) });
 export const fetchPipelineRun = (id: string) => request<PipelineRunView>(`/pipeline/runs/${id}`);
 export const fetchLatestPipelineRun = () => request<PipelineRunView | null>('/pipeline/runs/latest');

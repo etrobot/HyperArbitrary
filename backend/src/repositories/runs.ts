@@ -21,6 +21,7 @@ export interface RunTask {
   cacheKey?: string | null;
   stage?: string | null;
   error?: string | null;
+  config?: unknown;
   result?: unknown;
 }
 
@@ -35,11 +36,14 @@ interface TaskRow {
   cache_key: string | null;
   stage: string | null;
   error: string | null;
+  config_json: string;
   result_json: string | null;
 }
 
 function toTask(row: TaskRow): RunTask {
+  let config: unknown = null;
   let result: unknown = null;
+  try { config = JSON.parse(row.config_json); } catch { config = null; }
   if (row.result_json) {
     try { result = JSON.parse(row.result_json); } catch { result = null; }
   }
@@ -55,6 +59,7 @@ function toTask(row: TaskRow): RunTask {
     cacheKey: row.cache_key,
     stage: row.stage,
     error: row.error,
+    config,
     result,
   };
 }
@@ -95,6 +100,21 @@ export class ResearchRunTaskRepository {
     return row ? toTask(row) : null;
   }
 
+  /** 服务重启后恢复最近一次完整研究结果。运行中或损坏的空结果不会冒充历史结果。 */
+  latestCompleted(): RunTask | null {
+    const query = this.database.db.prepare(`
+      SELECT * FROM research_runs
+      WHERE status = 'completed' AND result_json IS NOT NULL AND result_json <> ''
+      ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?
+    `);
+    for (let offset = 0; ; offset += 1) {
+      const row = query.get(offset) as TaskRow | undefined;
+      if (!row) return null;
+      const task = toTask(row);
+      if (task.result !== null && task.result !== undefined) return task;
+    }
+  }
+
   cancel(id: string): boolean {
     const result = this.database.db.prepare("UPDATE research_runs SET status = 'cancelled', stage = 'cancelled', error = 'cancelled by user' WHERE id = ? AND status = 'running'").run(id);
     return Number(result.changes) > 0;
@@ -131,6 +151,21 @@ export class BacktestRunTaskRepository {
   findByCacheKey(cacheKey: string): RunTask | null {
     const row = this.database.db.prepare('SELECT * FROM backtest_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, 'completed') as TaskRow | undefined;
     return row ? toTask(row) : null;
+  }
+
+  /** 服务重启后恢复最近一次完整回测结果。 */
+  latestCompleted(): RunTask | null {
+    const query = this.database.db.prepare(`
+      SELECT * FROM backtest_runs
+      WHERE status = 'completed' AND result_json IS NOT NULL AND result_json <> ''
+      ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?
+    `);
+    for (let offset = 0; ; offset += 1) {
+      const row = query.get(offset) as TaskRow | undefined;
+      if (!row) return null;
+      const task = toTask(row);
+      if (task.result !== null && task.result !== undefined) return task;
+    }
   }
 
   cancel(id: string): boolean {

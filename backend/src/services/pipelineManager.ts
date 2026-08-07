@@ -24,8 +24,7 @@ import { BacktestRunTaskRepository, ResearchRunTaskRepository } from '../reposit
 import { runInWorker } from './workerRunner.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 import { structuredLog } from '../util/structuredLog.js';
-
-const FEATURE_ENGINE_VERSION = 'market-frame-polars-v1';
+import { FEATURE_ENGINE_VERSION } from '../frames/types.js';
 const PIPELINE_BACKFILL_POLL_MS = 700;
 const PAIR_BACKTEST_CONCURRENCY = 2;
 

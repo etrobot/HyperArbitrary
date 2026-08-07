@@ -162,23 +162,47 @@ function returnsFor(series: ResearchSeries): Map<number, number> {
   return result;
 }
 
-function residualize(values: ArrayLike<number>, factor: ArrayLike<number>): Float64Array {
-  const coefficient = beta(values, factor);
-  const result = new Float64Array(values.length);
-  for (let i = 0; i < values.length; i += 1) result[i] = values[i]! - coefficient * at(factor, i);
-  return result;
-}
-
 interface PairAxis {
   leader: string;
   follower: string;
-  basis: 'raw' | 'residual';
+  basis: 'raw';
   timestamps: number[];
   x: Float64Array<ArrayBufferLike>;
   y: Float64Array<ArrayBufferLike>;
 }
 
+export interface PairAxisRejectionSample {
+  leader: string;
+  follower: string;
+  leaderValidBars: number;
+  followerValidBars: number;
+  overlapBars: number;
+  requiredOverlapBars: number;
+  reason: 'insufficient_pair_overlap';
+}
+
+export interface PairAxisDiagnostics {
+  symbolCount: number;
+  pairCombinationCount: number;
+  orderedPairCount: number;
+  pairAxisBuiltCount: number;
+  pairAxisRejectedByOverlap: number;
+  pairAxisSampleMin: number;
+  pairAxisSampleMedian: number;
+  pairAxisSampleMax: number;
+  pairAxisRejectedSamples: PairAxisRejectionSample[];
+}
+
 const sideForSign = (sign: 1 | -1): 'long_follower' | 'short_follower' => (sign > 0 ? 'long_follower' : 'short_follower');
+
+function pairCombinationKey(left: string, right: string): string {
+  return left < right ? `${left}\u0000${right}` : `${right}\u0000${left}`;
+}
+
+function orientPairAxis(axis: PairAxis, reverse: boolean): PairAxis {
+  if (!reverse) return axis;
+  return { ...axis, leader: axis.follower, follower: axis.leader, x: axis.y, y: axis.x };
+}
 
 function trendAdjustmentFor(pair: PairAxis, seriesMap: Map<string, CandleBar[]>, asOf?: number, cache?: Map<string, TrendProfile>): number {
   const followerBars = seriesMap.get(pair.follower);
@@ -206,28 +230,34 @@ function buildPairAxes(input: {
   timestamps: number[];
   minOverlapBars: number;
   maxLagBars: number;
+  lookbackBars: number;
   matrix?: ResearchMatrix;
-}): PairAxis[] {
+}): { axes: PairAxis[]; diagnostics: PairAxisDiagnostics } {
   const maps = input.matrix ? undefined : new Map(input.series.map((series) => [series.symbol, returnsFor(series)]));
   const symbols = input.matrix ? input.matrix.symbols : [...maps!.keys()].sort();
-  const btc = maps?.get('BTC');
-  const btcIndex = input.matrix?.symbols.indexOf('BTC') ?? -1;
-  const timestampIndex = input.matrix ? new Map(input.matrix.timestamps.map((timestamp, index) => [timestamp, index])) : undefined;
   const symbolIndex = input.matrix ? new Map(input.matrix.symbols.map((symbol, index) => [symbol, index])) : undefined;
   const axes: PairAxis[] = [];
-  for (const leader of symbols) for (const follower of symbols) {
-    if (leader === follower) continue;
+  const requiredOverlapBars = input.minOverlapBars + input.maxLagBars;
+  const rejectedSamples: PairAxisRejectionSample[] = [];
+  for (let leaderIndex = 0; leaderIndex < symbols.length; leaderIndex += 1) for (let followerIndex = leaderIndex + 1; followerIndex < symbols.length; followerIndex += 1) {
+    const leader = symbols[leaderIndex]!;
+    const follower = symbols[followerIndex]!;
     const axisTimestamps: number[] = [];
     const xValues: number[] = [];
     const yValues: number[] = [];
+    let leaderValidBars = 0;
+    let followerValidBars = 0;
     if (input.matrix) {
       const leaderIndex = symbolIndex!.get(leader)!;
       const followerIndex = symbolIndex!.get(follower)!;
       for (let t = 0; t < input.matrix.width; t += 1) {
         const lo = leaderIndex * input.matrix.width + t;
         const fo = followerIndex * input.matrix.width + t;
-        const btcValid = btcIndex < 0 || input.matrix.valid[btcIndex * input.matrix.width + t] === 1;
-        if (input.matrix.valid[lo] && input.matrix.valid[fo] && btcValid) {
+        const leaderValid = input.matrix.valid[lo] === 1;
+        const followerValid = input.matrix.valid[fo] === 1;
+        if (leaderValid) leaderValidBars += 1;
+        if (followerValid) followerValidBars += 1;
+        if (leaderValid && followerValid) {
           axisTimestamps.push(input.matrix.timestamps[t]!);
           xValues.push(input.matrix.values[lo]!);
           yValues.push(input.matrix.values[fo]!);
@@ -237,34 +267,34 @@ function buildPairAxes(input: {
       const leaderMap = maps!.get(leader)!; const followerMap = maps!.get(follower)!;
       for (const timestamp of input.timestamps) {
         const xv = leaderMap.get(timestamp); const yv = followerMap.get(timestamp);
+        if (xv !== undefined) leaderValidBars += 1;
+        if (yv !== undefined) followerValidBars += 1;
         if (xv !== undefined && yv !== undefined) { axisTimestamps.push(timestamp); xValues.push(xv); yValues.push(yv); }
       }
     }
-    if (axisTimestamps.length < input.minOverlapBars + input.maxLagBars) continue;
-    let x: Float64Array<ArrayBufferLike> = Float64Array.from(xValues);
-    let y: Float64Array<ArrayBufferLike> = Float64Array.from(yValues);
-    if ((btc || btcIndex >= 0) && leader !== 'BTC' && follower !== 'BTC') {
-      const factor: number[] = [];
-      let factorComplete = true;
-      for (const timestamp of axisTimestamps) {
-        const value = btc
-          ? btc.get(timestamp)
-          : (() => {
-            const ti = timestampIndex!.get(timestamp)!;
-            const offset = btcIndex * input.matrix!.width + ti;
-            return input.matrix!.valid[offset] ? input.matrix!.values[offset]! : undefined;
-          })();
-        if (value === undefined) { factorComplete = false; break; }
-        factor.push(value);
-      }
-      if (!factorComplete) continue;
-      x = residualize(x, factor); y = residualize(y, factor);
-      axes.push({ leader, follower, basis: 'residual', timestamps: axisTimestamps, x, y });
-    } else {
-      axes.push({ leader, follower, basis: 'raw', timestamps: axisTimestamps, x, y });
+    if (axisTimestamps.length < requiredOverlapBars) {
+      if (rejectedSamples.length < 20) rejectedSamples.push({ leader, follower, leaderValidBars, followerValidBars, overlapBars: axisTimestamps.length, requiredOverlapBars, reason: 'insufficient_pair_overlap' });
+      continue;
     }
+    const start = Math.max(0, axisTimestamps.length - input.lookbackBars);
+    axes.push({ leader, follower, basis: 'raw', timestamps: axisTimestamps.slice(start), x: Float64Array.from(xValues.slice(start)), y: Float64Array.from(yValues.slice(start)) });
   }
-  return axes;
+  const samples = axes.map((axis) => axis.timestamps.length);
+  const pairCombinationCount = symbols.length * Math.max(0, symbols.length - 1) / 2;
+  return {
+    axes,
+    diagnostics: {
+      symbolCount: symbols.length,
+      pairCombinationCount,
+      orderedPairCount: pairCombinationCount * 2,
+      pairAxisBuiltCount: axes.length,
+      pairAxisRejectedByOverlap: pairCombinationCount - axes.length,
+      pairAxisSampleMin: samples.length ? Math.min(...samples) : 0,
+      pairAxisSampleMedian: median(samples),
+      pairAxisSampleMax: samples.length ? Math.max(...samples) : 0,
+      pairAxisRejectedSamples: rejectedSamples,
+    },
+  };
 }
 
 interface AxisSlice {
@@ -292,6 +322,34 @@ interface FoldCandidate {
   validation: Evaluation;
   qValue: number;
   permutationP: number;
+  fdrPassed: boolean;
+  permutationEvaluated: boolean;
+  permutationPassed: boolean;
+  validationPassed: boolean;
+  statisticallyValidated: boolean;
+}
+
+function foldCandidateScore(candidate: FoldCandidate, config: ResearchConfig): number {
+  const qConfidence = config.fdrQ > 0
+    ? clamp(1 - candidate.qValue / config.fdrQ, 0, 1)
+    : candidate.qValue === 0 ? 1 : 0;
+  const permutationConfidence = candidate.permutationEvaluated
+    ? clamp(1 - candidate.permutationP / 0.05, 0, 1)
+    : 0;
+  return 35 * clamp(candidate.train.edge / 0.1, 0, 1)
+    + 30 * clamp(candidate.validation.edge / 0.1, 0, 1)
+    + 15 * clamp((candidate.validation.accuracy - 0.5) / 0.2, 0, 1)
+    + 10 * clamp(candidate.train.shape, 0, 1)
+    + 5 * qConfidence
+    + 5 * permutationConfidence;
+}
+
+function isBetterFoldCandidate(candidate: FoldCandidate, current: FoldCandidate, config: ResearchConfig): boolean {
+  const candidateScore = foldCandidateScore(candidate, config);
+  const currentScore = foldCandidateScore(current, config);
+  if (candidateScore !== currentScore) return candidateScore > currentScore;
+  if (candidate.qValue !== current.qValue) return candidate.qValue < current.qValue;
+  return candidate.lag < current.lag;
 }
 
 /**
@@ -303,7 +361,7 @@ function scanFold(input: {
   config: ResearchConfig;
   seed: number;
   profile?: (stage: string, durationMs: number) => void;
-}): { candidates: FoldCandidate[]; hypothesisCount: number; fdrPassedCount: number; permutationPassedCount: number } {
+}): { observations: FoldCandidate[]; hypothesisCount: number; fdrPassedCount: number; permutationPassedCount: number; validationPassedCount: number } {
   const rng = createRng(input.seed);
   interface Raw { slice: AxisSlice; lag: number; train: Evaluation }
   const raw: Raw[] = [];
@@ -319,32 +377,66 @@ function scanFold(input: {
   const hypothesisCount = raw.length;
   const fdrStarted = performance.now();
   const q = qValues(raw.map((c) => c.train.pValue));
-  const eligible = raw
-    .map((c, index) => ({ ...c, qValue: q[index] ?? 1 }))
-    .filter((c) => c.train.edge >= input.config.minLagEdge && c.train.accuracy >= 0.5 && c.qValue <= input.config.fdrQ);
-  const fdrPassedCount = eligible.length;
-  input.profile?.('fdr', performance.now() - fdrStarted);
-  const confirmed: Array<Raw & { qValue: number; permutationP: number }> = [];
-  const permutationStarted = performance.now();
-  for (const c of eligible) {
-    const permutationP = permutationPValue(c.slice.trainX, c.slice.trainY, c.train, input.config.permutations, rng, input.config.maxLagBars);
-    confirmed.push({ ...c, permutationP });
-  }
-  const passPerm = confirmed.filter((c) => c.permutationP <= 0.05);
-  const permutationPassedCount = passPerm.length;
-  input.profile?.('permutation', performance.now() - permutationStarted);
-  const candidates: FoldCandidate[] = [];
-  for (const c of passPerm) {
-    const validLen = c.slice.validationX.length;
-    if (validLen <= c.lag + MIN_VALIDATION_BARS) continue; // 验证样本不足 -> 淘汰
-    const validation = evaluate(c.slice.validationX, c.slice.validationY, c.lag);
-    const valid = validation.edge >= input.config.minLagEdge
-      && validation.sign === c.train.sign
+  const assessed: FoldCandidate[] = raw.map((candidate, index) => {
+    const qValue = q[index] ?? 1;
+    const validLen = candidate.slice.validationX.length;
+    const hasValidation = validLen > candidate.lag + MIN_VALIDATION_BARS;
+    const validation = hasValidation
+      ? evaluate(candidate.slice.validationX, candidate.slice.validationY, candidate.lag)
+      : { ...candidate.train, edge: 0, accuracy: 0, shape: 0, lagged: 0, synchronous: 0, pValue: 1 };
+    const fdrPassed = candidate.train.edge >= input.config.minLagEdge
+      && candidate.train.accuracy >= 0.5
+      && qValue <= input.config.fdrQ;
+    const validationPassed = hasValidation
+      && validation.edge >= input.config.minLagEdge
+      && validation.sign === candidate.train.sign
       && validation.accuracy >= 0.5;
-    if (!valid) continue;
-    candidates.push({ axis: c.slice.axis, lag: c.lag, train: c.train, validation, qValue: c.qValue, permutationP: c.permutationP });
+    return {
+      axis: candidate.slice.axis,
+      lag: candidate.lag,
+      train: candidate.train,
+      validation,
+      qValue,
+      permutationP: 1,
+      fdrPassed,
+      permutationEvaluated: false,
+      permutationPassed: false,
+      validationPassed,
+      statisticallyValidated: false,
+    };
+  });
+  const fdrPassedCount = assessed.filter((candidate) => candidate.fdrPassed).length;
+  input.profile?.('fdr', performance.now() - fdrStarted);
+  const permutationStarted = performance.now();
+  const sliceByAxis = new Map(input.slices.map((slice) => [slice.axis, slice]));
+  for (const candidate of assessed) {
+    if (!candidate.fdrPassed) continue;
+    const slice = sliceByAxis.get(candidate.axis);
+    if (!slice) continue;
+    candidate.permutationP = permutationPValue(slice.trainX, slice.trainY, candidate.train, input.config.permutations, rng, input.config.maxLagBars);
+    candidate.permutationEvaluated = true;
+    candidate.permutationPassed = candidate.permutationP <= 0.05;
+    candidate.statisticallyValidated = candidate.permutationPassed && candidate.validationPassed;
   }
-  return { candidates, hypothesisCount, fdrPassedCount, permutationPassedCount };
+  const permutationPassedCount = assessed.filter((candidate) => candidate.permutationPassed).length;
+  input.profile?.('permutation', performance.now() - permutationStarted);
+
+  // 每个有序配对在每个 fold 都保留一个可评分的最佳 lag。统计检验只决定
+  // validationStatus/置信度，不再把有完整数据的配对从排行榜硬删除。
+  const bestByPair = new Map<string, FoldCandidate>();
+  for (const candidate of assessed) {
+    const key = `${candidate.axis.leader}->${candidate.axis.follower}`;
+    const current = bestByPair.get(key);
+    if (!current || isBetterFoldCandidate(candidate, current, input.config)) bestByPair.set(key, candidate);
+  }
+  const observations = [...bestByPair.values()];
+  return {
+    observations,
+    hypothesisCount,
+    fdrPassedCount,
+    permutationPassedCount,
+    validationPassedCount: assessed.filter((candidate) => candidate.statisticallyValidated).length,
+  };
 }
 
 function hashOf(value: string): number {
@@ -371,9 +463,11 @@ export function runResearch(input: {
     input.profile?.(stage, performance.now() - started);
     return result;
   };
-  const matrix = timed('matrixBuild', () => buildResearchMatrix(input.series, { lookbackBars: config.lookbackBars, dataCutoff: input.dataCutoff, datasetVersion: input.datasetVersion, profile: input.profile }));
+  const matrix = timed('matrixBuild', () => buildResearchMatrix(input.series, { lookbackBars: config.lookbackBars, pairLocalLookback: true, dataCutoff: input.dataCutoff, datasetVersion: input.datasetVersion, profile: input.profile }));
   const timestamps = matrix.timestamps;
-  const axes = timed('pairAxisBuild', () => buildPairAxes({ series: input.series, timestamps, minOverlapBars: config.minOverlapBars, maxLagBars: config.maxLagBars, matrix }));
+  const axisBuild = timed('pairAxisBuild', () => buildPairAxes({ series: input.series, timestamps, minOverlapBars: config.minOverlapBars, maxLagBars: config.maxLagBars, lookbackBars: config.lookbackBars, matrix }));
+  const { axes } = axisBuild;
+  structuredLog({ level: 'info', module: 'researchEngine', stage: 'pair_axes_built', operation: 'research', symbolCount: axisBuild.diagnostics.symbolCount, orderedPairCount: axisBuild.diagnostics.orderedPairCount, pairAxisBuiltCount: axisBuild.diagnostics.pairAxisBuiltCount, pairAxisRejectedByOverlap: axisBuild.diagnostics.pairAxisRejectedByOverlap, pairAxisSampleMin: axisBuild.diagnostics.pairAxisSampleMin, pairAxisSampleMedian: axisBuild.diagnostics.pairAxisSampleMedian, pairAxisSampleMax: axisBuild.diagnostics.pairAxisSampleMax, pairAxisRejectedSamples: axisBuild.diagnostics.pairAxisRejectedSamples });
 
   type ResearchCandidate = { axis: PairAxis; lag: number; x: ArrayLike<number>; y: ArrayLike<number>; split: number; train: Evaluation; validation: Evaluation };
   const allResults: ResearchCandidate[] = [];
@@ -405,6 +499,11 @@ export function runResearch(input: {
       && candidate.qValue <= config.fdrQ)
     .sort((a, b) => b.train.edge - a.train.edge)
     .slice(0, Math.max(config.maxPairs * 5, config.maxPairs));
+  const validationPassedCount = allResults.filter((candidate, index) => (q[index] ?? 1) <= config.fdrQ
+    && candidate.train.edge >= config.minLagEdge
+    && candidate.validation.edge >= config.minLagEdge
+    && candidate.validation.sign === candidate.train.sign
+    && candidate.validation.accuracy >= 0.5).length;
   input.profile?.('fdr', performance.now() - fdrStarted);
   const permutationStarted = performance.now();
   const confirmed = eligible.map((candidate) => {
@@ -442,7 +541,7 @@ export function runResearch(input: {
         hypothesisCount: raw.length,
         permutationCount: config.permutations,
         score,
-        returnBasis: candidate.axis.basis,
+        returnBasis: 'raw',
         startTimestamp: first,
         endTimestamp: last,
         trendAdjustment,
@@ -462,8 +561,11 @@ export function runResearch(input: {
       hypothesisCount: raw.length,
       fdrPassedCount: allResults.filter((_candidate, index) => (q[index] ?? 1) <= config.fdrQ).length,
       permutationPassedCount: confirmed.filter((candidate) => candidate.permutationP <= 0.05).length,
+      validationPassedCount,
       stableCandidateCount: pairs.length,
+      selectedPairCount: pairs.length,
       survivorBias: true,
+      ...axisBuild.diagnostics,
     },
     pairs,
     strategyVersion: RESEARCH_STRATEGY_VERSION,
@@ -478,8 +580,13 @@ export function runResearch(input: {
 interface PairAggregate {
   leader: string;
   follower: string;
-  basis: 'raw' | 'residual';
+  basis: 'raw';
+  observedCount: number;
   selectedCount: number;
+  fdrPassedCount: number;
+  permutationPassedCount: number;
+  validationPassedCount: number;
+  permutationEvaluatedCount: number;
   lagCounts: Map<number, number>;
   signCounts: Map<1 | -1, number>;
   trainEdges: number[];
@@ -518,7 +625,7 @@ export function runRollingResearch(input: {
 }): RollingResearchResult {
   const config = { ...DEFAULT_RESEARCH_CONFIG, ...input.config };
   const seed = input.options?.seed ?? 20260801;
-  const strategyVersion = input.options?.strategyVersion ?? 'lead-lag-rolling-v1';
+  const strategyVersion = input.options?.strategyVersion ?? RESEARCH_STRATEGY_VERSION;
   const folds = Math.max(1, Math.trunc(input.options?.folds ?? DEFAULT_ROLLING_FOLDS));
   const validationRatio = input.options?.validationRatio ?? DEFAULT_ROLLING_VALIDATION_RATIO;
   const rollStepBars = Math.max(1, Math.trunc(input.options?.rollStepBars ?? 14 * 24));
@@ -535,11 +642,13 @@ export function runRollingResearch(input: {
   // fold splitter enforce the actual usable count when the stored history is
   // shorter.
   const contextBars = rollingContextBars(config, { folds, rollStepBars });
-  const matrix = buildResearchMatrix(input.series, { lookbackBars: contextBars, dataCutoff: input.options?.dataCutoff, datasetVersion: input.options?.datasetVersion, profile: input.options?.profile });
+  const matrix = buildResearchMatrix(input.series, { lookbackBars: contextBars, pairLocalLookback: true, dataCutoff: input.options?.dataCutoff, datasetVersion: input.options?.datasetVersion, profile: input.options?.profile });
   const timestamps = matrix.timestamps;
   const axisStarted = performance.now();
-  const axes = buildPairAxes({ series: input.series, timestamps, minOverlapBars: config.minOverlapBars, maxLagBars: config.maxLagBars, matrix });
+  const axisBuild = buildPairAxes({ series: input.series, timestamps, minOverlapBars: config.minOverlapBars, maxLagBars: config.maxLagBars, lookbackBars: contextBars, matrix });
+  const { axes } = axisBuild;
   input.options?.profile?.('pairAxisBuild', performance.now() - axisStarted);
+  structuredLog({ level: 'info', module: 'researchEngine', stage: 'pair_axes_built', operation: 'rollingResearch', symbolCount: axisBuild.diagnostics.symbolCount, orderedPairCount: axisBuild.diagnostics.orderedPairCount, pairAxisBuiltCount: axisBuild.diagnostics.pairAxisBuiltCount, pairAxisRejectedByOverlap: axisBuild.diagnostics.pairAxisRejectedByOverlap, pairAxisSampleMin: axisBuild.diagnostics.pairAxisSampleMin, pairAxisSampleMedian: axisBuild.diagnostics.pairAxisSampleMedian, pairAxisSampleMax: axisBuild.diagnostics.pairAxisSampleMax, pairAxisRejectedSamples: axisBuild.diagnostics.pairAxisRejectedSamples, dataCutoff: input.options?.dataCutoff ?? null, datasetVersion: input.options?.datasetVersion ?? null, strategyVersion });
 
   const n = timestamps.length;
   const testLen = Math.max(MIN_VALIDATION_BARS * 3, Math.floor(n * 0.2));
@@ -576,7 +685,7 @@ export function runRollingResearch(input: {
       slices.push({ axis, trainX: train.x, trainY: train.y, validationX: validation.x, validationY: validation.y, testX: test.x, testY: test.y });
     }
 
-    const { candidates: foldCandidates, hypothesisCount, fdrPassedCount, permutationPassedCount } = scanFold({ slices, config, seed: foldSeed, profile: (stage, durationMs) => input.options?.profile?.(`fold${k}.${stage}`, durationMs) });
+    const { observations: foldObservations, hypothesisCount, fdrPassedCount, permutationPassedCount, validationPassedCount } = scanFold({ slices, config, seed: foldSeed, profile: (stage, durationMs) => input.options?.profile?.(`fold${k}.${stage}`, durationMs) });
 
     foldReports.push({
       foldIndex: k,
@@ -589,30 +698,29 @@ export function runRollingResearch(input: {
       hypothesisCount,
       fdrPassedCount,
       permutationPassedCount,
-      candidates: foldCandidates.length,
+      validationPassedCount,
+      candidates: validationPassedCount,
+      rankedCandidates: foldObservations.length,
       trainValidSamples: slices.reduce((sum, slice) => sum + slice.trainX.length, 0),
       validationValidSamples: slices.reduce((sum, slice) => sum + slice.validationX.length, 0),
       testValidSamples: slices.reduce((sum, slice) => sum + slice.testX.length, 0),
       seed: foldSeed,
     });
-    structuredLog({ level: 'info', module: 'researchEngine', stage: 'fold_completed', operation: 'rollingResearch', progress: (k + 1) / usableFolds, foldIndex: k, symbolCount: input.series.length, barCount: n, hypothesisCount, fdrPassedCount, permutationPassedCount, datasetVersion: input.options?.datasetVersion ?? null, dataCutoff: input.options?.dataCutoff ?? null, strategyVersion, featureEngineVersion: matrix.frame.featureEngineVersion });
+    structuredLog({ level: 'info', module: 'researchEngine', stage: 'fold_completed', operation: 'rollingResearch', progress: (k + 1) / usableFolds, foldIndex: k, symbolCount: input.series.length, barCount: n, hypothesisCount, fdrPassedCount, permutationPassedCount, validationPassedCount, datasetVersion: input.options?.datasetVersion ?? null, dataCutoff: input.options?.dataCutoff ?? null, strategyVersion, featureEngineVersion: matrix.frame.featureEngineVersion });
 
-    // 每对配对每折只取「训练 edge 最高」的那条 lag 作为该折的代表，
-    // 避免同一折内多条 lag 都入选导致 lag 计数被重复计入（§7.3）。
-    const bestPerPair = new Map<string, FoldCandidate>();
-    for (const candidate of foldCandidates) {
-      const key = `${candidate.axis.leader}->${candidate.axis.follower}`;
-      const existing = bestPerPair.get(key);
-      if (!existing || candidate.train.edge > existing.train.edge) bestPerPair.set(key, candidate);
-    }
-    for (const candidate of bestPerPair.values()) {
+    for (const candidate of foldObservations) {
       const key = `${candidate.axis.leader}->${candidate.axis.follower}`;
       let agg = byPair.get(key);
       if (!agg) {
-        agg = { leader: candidate.axis.leader, follower: candidate.axis.follower, basis: candidate.axis.basis, selectedCount: 0, lagCounts: new Map(), signCounts: new Map(), trainEdges: [], validationEdges: [], testEdges: [], accuracies: [], laggedCorrelations: [], synchronousCorrelations: [], shapes: [], permutationPs: [], qValues: [], hypothesisCounts: [], foldStats: [], selectedLags: [], trendAdjustments: [] };
+        agg = { leader: candidate.axis.leader, follower: candidate.axis.follower, basis: candidate.axis.basis, observedCount: 0, selectedCount: 0, fdrPassedCount: 0, permutationPassedCount: 0, validationPassedCount: 0, permutationEvaluatedCount: 0, lagCounts: new Map(), signCounts: new Map(), trainEdges: [], validationEdges: [], testEdges: [], accuracies: [], laggedCorrelations: [], synchronousCorrelations: [], shapes: [], permutationPs: [], qValues: [], hypothesisCounts: [], foldStats: [], selectedLags: [], trendAdjustments: [] };
         byPair.set(key, agg);
       }
-      agg.selectedCount += 1;
+      agg.observedCount += 1;
+      if (candidate.statisticallyValidated) agg.selectedCount += 1;
+      if (candidate.fdrPassed) agg.fdrPassedCount += 1;
+      if (candidate.permutationPassed) agg.permutationPassedCount += 1;
+      if (candidate.validationPassed) agg.validationPassedCount += 1;
+      if (candidate.permutationEvaluated) agg.permutationEvaluatedCount += 1;
       agg.selectedLags.push(candidate.lag);
       agg.lagCounts.set(candidate.lag, (agg.lagCounts.get(candidate.lag) ?? 0) + 1);
       agg.signCounts.set(candidate.train.sign, (agg.signCounts.get(candidate.train.sign) ?? 0) + 1);
@@ -625,7 +733,18 @@ export function runRollingResearch(input: {
       agg.permutationPs.push(candidate.permutationP);
       agg.qValues.push(candidate.qValue);
       agg.hypothesisCounts.push(hypothesisCount);
-      agg.foldStats.push({ foldIndex: k, pValue: candidate.train.pValue, fdrQValue: candidate.qValue, permutationP: candidate.permutationP, hypothesisCount });
+      agg.foldStats.push({
+        foldIndex: k,
+        pValue: candidate.train.pValue,
+        fdrQValue: candidate.qValue,
+        permutationP: candidate.permutationP,
+        hypothesisCount,
+        fdrPassed: candidate.fdrPassed,
+        permutationEvaluated: candidate.permutationEvaluated,
+        permutationPassed: candidate.permutationPassed,
+        validationPassed: candidate.validationPassed,
+        statisticallyValidated: candidate.statisticallyValidated,
+      });
       if (useTrend) agg.trendAdjustments.push(trendAdjustmentFor(candidate.axis, seriesMap, trainT, trendCache));
       const slice = slices.find((s) => s.axis === candidate.axis);
       if (slice && slice.testX.length > candidate.lag + 2) {
@@ -636,26 +755,43 @@ export function runRollingResearch(input: {
   }
 
   const pairs: PairResearchResult[] = [];
+  const requiredValidatedFolds = Math.max(1, Math.ceil(usableFolds * minFoldsRatio));
   for (const agg of byPair.values()) {
-    if (agg.selectedCount < Math.ceil(usableFolds * minFoldsRatio)) continue;
     const chosenLag = [...agg.lagCounts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0]![0];
     const majoritySign = [...agg.signCounts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
-    const lagStability = agg.selectedCount ? (agg.lagCounts.get(chosenLag) ?? 0) / agg.selectedCount : 0;
-    const signConsistency = agg.selectedCount ? (agg.signCounts.get(majoritySign) ?? 0) / agg.selectedCount : 0;
+    const lagStability = agg.observedCount ? (agg.lagCounts.get(chosenLag) ?? 0) / agg.observedCount : 0;
+    const signConsistency = agg.observedCount ? (agg.signCounts.get(majoritySign) ?? 0) / agg.observedCount : 0;
     const selectionRate = agg.selectedCount / usableFolds;
+    const statisticallyValidated = agg.selectedCount >= requiredValidatedFolds;
+    const validationStatus: NonNullable<PairResearchResult['validationStatus']> = statisticallyValidated
+      ? 'validated'
+      : agg.selectedCount > 0 ? 'provisional' : 'observed';
 
     const axis = axes.find((a) => a.leader === agg.leader && a.follower === agg.follower);
     const trendAdjustment = useTrend && axis !== undefined ? mean(agg.trendAdjustments) : 0;
     const trendBonus = clamp((trendAdjustment + 1) / 2, 0, 1);
-    const validationPersistRate = agg.selectedCount
-      ? agg.validationEdges.filter((e) => e >= config.minLagEdge).length / agg.selectedCount : 0;
+    const validationPersistRate = agg.observedCount
+      ? agg.validationEdges.filter((e) => e >= config.minLagEdge).length / agg.observedCount : 0;
+    const trainEdgeQuality = clamp(median(agg.trainEdges) / 0.1, 0, 1);
+    const validationEdgeQuality = clamp(median(agg.validationEdges) / 0.1, 0, 1);
+    const accuracyQuality = clamp(((agg.observedCount ? mean(agg.accuracies) : 0) - 0.5) / 0.2, 0, 1);
+    const stabilityQuality = validationPersistRate * (0.5 * lagStability + 0.5 * signConsistency);
+    const statisticalConfidence = agg.observedCount
+      ? 0.4 * (agg.fdrPassedCount / agg.observedCount)
+        + 0.3 * (agg.permutationPassedCount / agg.observedCount)
+        + 0.3 * selectionRate
+      : 0;
 
-    const score = clamp(0, 100,
-      25 * clamp(median(agg.trainEdges) / 0.1, 0, 1)
-      + 25 * (0.4 * validationPersistRate + 0.3 * lagStability + 0.3 * signConsistency)
-      + 15 * selectionRate
-      + 15 * (agg.selectedCount ? mean(agg.accuracies) : 0)
-      + 10 * trendBonus);
+    const score = clamp(
+      20 * trainEdgeQuality
+      + 25 * validationEdgeQuality
+      + 15 * accuracyQuality
+      + 15 * stabilityQuality
+      + 20 * statisticalConfidence
+      + 5 * trendBonus,
+      0,
+      100,
+    );
 
     const rowTimestamps = axis?.timestamps ?? [];
     pairs.push({
@@ -667,21 +803,28 @@ export function runRollingResearch(input: {
       synchronousCorrelation: mean(agg.synchronousCorrelations),
       laggedCorrelation: mean(agg.laggedCorrelations),
       lagEdge: mean(agg.trainEdges),
-      directionalAccuracy: agg.selectedCount ? mean(agg.accuracies) : 0,
+      directionalAccuracy: agg.observedCount ? mean(agg.accuracies) : 0,
       shapeSimilarity: mean(agg.shapes),
       trainLagEdge: mean(agg.trainEdges),
       validationLagEdge: mean(agg.validationEdges),
-      validationDirectionalAccuracy: agg.selectedCount ? mean(agg.accuracies) : 0,
+      validationDirectionalAccuracy: agg.observedCount ? mean(agg.accuracies) : 0,
       pValue: mean(agg.permutationPs),
       fdrQValue: mean(agg.qValues),
       hypothesisCount: agg.hypothesisCounts.reduce((sum, count) => sum + count, 0),
       permutationCount: config.permutations,
       score,
-      returnBasis: agg.basis,
+      validationStatus,
+      statisticallyValidated,
+      returnBasis: 'raw',
       startTimestamp: rowTimestamps[0] ?? 0,
       endTimestamp: rowTimestamps.at(-1) ?? 0,
       foldsSelected: agg.selectedCount,
       foldsTotal: usableFolds,
+      observedFolds: agg.observedCount,
+      fdrPassedFolds: agg.fdrPassedCount,
+      permutationEvaluatedFolds: agg.permutationEvaluatedCount,
+      permutationPassedFolds: agg.permutationPassedCount,
+      validationPassedFolds: agg.validationPassedCount,
       selectionRate,
       lagStability,
       signConsistency,
@@ -693,7 +836,10 @@ export function runRollingResearch(input: {
     });
   }
 
-  pairs.sort((a, b) => b.score - a.score);
+  pairs.sort((a, b) => b.score - a.score
+    || Number(b.statisticallyValidated) - Number(a.statisticallyValidated)
+    || b.validationLagEdge - a.validationLagEdge
+    || a.pairId.localeCompare(b.pairId));
   const topPairs = pairs.slice(0, config.maxPairs);
   const dataCutoff = input.options?.dataCutoff ?? timestamps.at(-1) ?? Date.now();
 
@@ -715,8 +861,12 @@ export function runRollingResearch(input: {
       hypothesisCount: foldReports.reduce((s, f) => s + f.hypothesisCount, 0),
       fdrPassedCount: foldReports.reduce((s, f) => s + f.fdrPassedCount, 0),
       permutationPassedCount: foldReports.reduce((s, f) => s + f.permutationPassedCount, 0),
-      stableCandidateCount: topPairs.length,
+      validationPassedCount: foldReports.reduce((s, f) => s + f.validationPassedCount, 0),
+      stableCandidateCount: pairs.filter((pair) => pair.statisticallyValidated).length,
+      rankedCandidateCount: pairs.length,
+      selectedPairCount: topPairs.length,
       survivorBias: true,
+      ...axisBuild.diagnostics,
     },
     pairs: topPairs,
   };

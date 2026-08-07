@@ -7,6 +7,7 @@ import type {
   PaperAccountSnapshot,
   PaperEvaluationResult,
   PipelineRunView,
+  PortfolioBacktestResult,
   PortfolioBacktestConfig,
   WalkForwardBacktestResult,
   WalkForwardRunView,
@@ -34,6 +35,8 @@ import {
   fetchPaper,
   fetchPipelineRun,
   fetchLatestPipelineRun,
+  fetchLatestResearchRun,
+  fetchLatestBacktestRun,
   runPaperEvaluation,
   waitForPipeline,
   cancelWalkForwardRun,
@@ -84,6 +87,9 @@ export default function App(): ReactElement {
   const [selectedMarket, setSelectedMarket] = useState<MarketRankingItem | null>(null);
   const [research, setResearch] = useState<ResearchResult | null>(null);
   const [selectedPair, setSelectedPair] = useState<PairResearchResult | null>(null);
+  const [persistedBacktest, setPersistedBacktest] = useState<PortfolioBacktestResult | null>(null);
+  const [restoredResearchAt, setRestoredResearchAt] = useState<number | null>(null);
+  const [restoredBacktestAt, setRestoredBacktestAt] = useState<number | null>(null);
   const [backtest, setBacktest] = useState<WalkForwardBacktestResult | null>(null);
   const [walkForward, setWalkForward] = useState<WalkForwardRunView | null>(null);
   const [pipeline, setPipeline] = useState<PipelineRunView | null>(null);
@@ -113,11 +119,31 @@ export default function App(): ReactElement {
   useEffect(() => { void loadMarkets(); void loadPaper(); }, []);
   useEffect(() => { const timer = setInterval(() => { void loadPaper(); }, 60_000); return () => clearInterval(timer); }, []);
 
+  useEffect(() => {
+    let disposed = false;
+    void Promise.all([fetchLatestResearchRun(), fetchLatestBacktestRun()])
+      .then(([researchRun, backtestRun]) => {
+        if (disposed) return;
+        if (researchRun?.status === 'completed' && researchRun.result) {
+          setResearch(researchRun.result);
+          setSelectedPair(researchRun.result.pairs[0] ?? null);
+          setRestoredResearchAt(researchRun.createdAt);
+        }
+        if (backtestRun?.status === 'completed' && backtestRun.result) {
+          setPersistedBacktest(backtestRun.result);
+          setRestoredBacktestAt(backtestRun.createdAt);
+        }
+      })
+      .catch((caught) => console.warn('persisted research/backtest unavailable', caught));
+    return () => { disposed = true; };
+  }, []);
+
   const applyPipelineResult = (run: PipelineRunView) => {
     setPipeline(run);
     if (!run.result) return;
     setResearch(run.result.research);
     setSelectedPair(run.result.research.pairs[0] ?? null);
+    if (run.result.portfolioBacktest) setPersistedBacktest(run.result.portfolioBacktest);
   };
 
   const applyWalkForward = (run: WalkForwardRunView) => {
@@ -172,7 +198,7 @@ export default function App(): ReactElement {
     void (async () => {
       try {
         const initial = savedId ? await fetchWalkForwardRun(savedId) : await fetchLatestWalkForwardRun();
-        if (!initial || (!savedId && !['queued', 'running'].includes(initial.status))) return;
+        if (!initial) return;
         applyWalkForward(initial);
         if (['queued', 'running'].includes(initial.status)) {
           setView('backtest'); setBusy(true);
@@ -180,6 +206,8 @@ export default function App(): ReactElement {
           const final = await waitForWalkForward(runId, applyWalkForward);
           applyWalkForward(final);
           if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `walk-forward ${final.status}`);
+        } else if (initial.result) {
+          setView('backtest');
         }
         localStorage.removeItem('hyperarbitrary.walkForwardRunId');
       } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
@@ -255,14 +283,15 @@ export default function App(): ReactElement {
 
   const renderResearch = () => {
     const folds: RollingFold[] = research && 'folds' in research ? (research as ResearchResult & { folds: RollingFold[] }).folds : [];
+    const portfolioBacktest = pipeline?.result?.portfolioBacktest ?? persistedBacktest;
     return <div className="p-2 min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col min-[1120px]:overflow-hidden">
       <section className="flex items-center justify-between gap-5 mt-4 px-4 py-3 border border-hairline bg-surface-card rounded-lg min-[1120px]:mt-1 max-[820px]:flex-col max-[820px]:items-start"><div className="flex items-center gap-3.5 flex-wrap"><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">SCAN SETTINGS</span><label className="text-muted text-[11px] font-mono whitespace-nowrap">LOOKBACK <input type="number" value={researchConfig.lookbackBars} min={240} max={2000} onChange={(event) => setResearchConfig({ ...researchConfig, lookbackBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">MAX LAG <input type="number" value={researchConfig.maxLagBars} min={1} max={24} onChange={(event) => setResearchConfig({ ...researchConfig, maxLagBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /> h</label><label className="text-muted text-[11px] font-mono whitespace-nowrap">FDR Q <input type="number" value={researchConfig.fdrQ} min={0.01} max={1} step={0.01} onChange={(event) => setResearchConfig({ ...researchConfig, fdrQ: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">PERMUTATIONS <input type="number" value={researchConfig.permutations} min={0} max={1000} step={50} onChange={(event) => setResearchConfig({ ...researchConfig, permutations: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label></div><p className="m-0 text-muted-soft text-[11px]">Top 50 snapshot locked per run · {markets?.eligibleCount ?? '—'} markets</p></section>
       {renderPipelineStatus()}
       {renderReadiness()}
-      <section className="grid grid-cols-5 gap-2.5 pt-2.5 max-[520px]:grid-cols-2"><div className="metric-card"><small>HYPOTHESES TESTED</small><strong>{research?.summary.hypothesisCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>FDR PASSED</small><strong className="text-accent-emerald">{research?.summary.fdrPassedCount ?? '—'}</strong><span>q ≤ {research?.config.fdrQ ?? researchConfig.fdrQ}</span></div><div className="metric-card"><small>PERMUTATION PASSED</small><strong>{research?.summary.permutationPassedCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>STABLE CANDIDATES</small><strong>{research?.pairs.length ?? '—'}</strong><span>after fold filter</span></div><div className="metric-card"><small>EXCLUDED SYMBOLS</small><strong>{pipeline?.excludedSymbols.length ?? '—'}</strong><span>readiness</span></div></section>
-      {folds.length > 0 && <section className="mt-2.5 p-3 border border-hairline bg-surface-card rounded-lg overflow-x-auto"><div className="text-primary text-[11px] font-mono tracking-[.15em] mb-2">FOLD FUNNEL</div><table className="data-table min-w-[620px]"><thead><tr><th>FOLD</th><th>HYPOTHESES</th><th>FDR</th><th>PERMUTATION</th><th>VALIDATED CANDIDATES</th></tr></thead><tbody>{folds.map((fold) => <tr key={fold.foldIndex}><td>{fold.foldIndex + 1}</td><td>{fold.hypothesisCount}</td><td>{fold.fdrPassedCount}</td><td>{fold.permutationPassedCount}</td><td>{fold.candidates}</td></tr>)}</tbody></table></section>}
-      {pipeline?.result?.portfolioBacktest && <section className="mt-2.5 p-3 border border-accent-blue/25 bg-surface-card rounded-lg overflow-x-auto"><div className="flex items-center justify-between mb-2"><span className="text-accent-blue text-[11px] font-mono tracking-[.15em]">PORTFOLIO BACKTEST</span><span className="text-muted-soft text-[10px] font-mono">组合 Sharpe，不是单配对 Sharpe · {pipeline.result.portfolioBacktest.datasetVersion ?? 'incomplete dataset'}</span></div><div className="flex flex-wrap gap-4 text-[11px] font-mono text-muted"><span>return <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.totalReturnPct.toFixed(2)}%</b></span><span>Sharpe <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.sharpe?.toFixed(2) ?? '—'}</b></span><span>drawdown <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.maxDrawdownPct.toFixed(2)}%</b></span><span>trades <b className="text-ink">{pipeline.result.portfolioBacktest.metrics.tradeCount}</b></span></div><table className="data-table min-w-[560px] mt-2"><thead><tr><th className="align-left">PAIR CONTRIBUTION</th><th>TRADES</th><th>PNL</th><th>RETURN</th></tr></thead><tbody>{pipeline.result.portfolioBacktest.pairContributions.map((item) => <tr key={item.pairId}><td className="align-left font-mono">{item.pairId}</td><td>{item.tradeCount}</td><td>{item.pnl.toFixed(2)}</td><td>{item.returnPct.toFixed(2)}%</td></tr>)}</tbody></table></section>}
-      <div className="grid grid-cols-[minmax(0,1fr)_330px] gap-3 mt-2.5 min-[1120px]:flex-1 min-[1120px]:min-h-0 max-[1120px]:grid-cols-1"><section className="border border-hairline bg-surface-card rounded-xl min-w-0 overflow-hidden"><div className="flex items-center justify-between gap-4 px-4 py-3 border-b border-hairline"><div><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">PAIR RANKING</span><h2 className="mt-1 text-primary text-sm font-bold">Research score + pair diagnostics</h2></div><span className="text-muted-soft text-[11px] font-mono">{research ? `${research.datasetVersion ?? 'incomplete dataset'} · cutoff ${research.dataCutoff ? new Date(research.dataCutoff).toISOString() : '—'}` : 'run a pipeline to populate'}</span></div>{research && <PairRankingTable pairs={research.pairs} ranking={pipeline?.result?.ranking ?? null} selected={selectedPair?.pairId ?? null} onSelect={setSelectedPair} onInspect={inspectPair} />}</section><PairDetailPanel pair={selectedPair} onClose={() => setSelectedPair(null)} onInspect={inspectPair} /></div>
+      <section className="grid grid-cols-5 gap-2.5 pt-2.5 max-[520px]:grid-cols-2"><div className="metric-card"><small>HYPOTHESES TESTED</small><strong>{research?.summary.hypothesisCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>FDR PASSED</small><strong className="text-accent-emerald">{research?.summary.fdrPassedCount ?? '—'}</strong><span>q ≤ {research?.config.fdrQ ?? researchConfig.fdrQ}</span></div><div className="metric-card"><small>PERMUTATION PASSED</small><strong>{research?.summary.permutationPassedCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>RANKED PAIRS</small><strong>{research?.summary.rankedCandidateCount ?? research?.pairs.length ?? '—'}</strong><span>{research ? `${research.summary.stableCandidateCount ?? 0} strictly validated` : 'continuous score'}</span></div><div className="metric-card"><small>EXCLUDED SYMBOLS</small><strong>{pipeline?.excludedSymbols.length ?? '—'}</strong><span>readiness</span></div></section>
+      {folds.length > 0 && <section className="mt-2.5 p-3 border border-hairline bg-surface-card rounded-lg overflow-x-auto"><div className="text-primary text-[11px] font-mono tracking-[.15em] mb-2">FOLD FUNNEL</div><table className="data-table min-w-[720px]"><thead><tr><th>FOLD</th><th>HYPOTHESES</th><th>SCORED PAIRS</th><th>FDR</th><th>PERMUTATION</th><th>VALIDATED</th></tr></thead><tbody>{folds.map((fold) => <tr key={fold.foldIndex}><td>{fold.foldIndex + 1}</td><td>{fold.hypothesisCount}</td><td>{fold.rankedCandidates ?? fold.candidates}</td><td>{fold.fdrPassedCount}</td><td>{fold.permutationPassedCount}</td><td>{fold.candidates}</td></tr>)}</tbody></table></section>}
+      {portfolioBacktest && <section className="mt-2.5 p-3 border border-accent-blue/25 bg-surface-card rounded-lg overflow-x-auto"><div className="flex items-center justify-between mb-2"><span className="text-accent-blue text-[11px] font-mono tracking-[.15em]">PORTFOLIO BACKTEST</span><span className="text-muted-soft text-[10px] font-mono">{pipeline?.result?.portfolioBacktest ? 'CURRENT PIPELINE' : `RESTORED ${restoredBacktestAt ? new Date(restoredBacktestAt).toISOString() : ''}`} · {portfolioBacktest.datasetVersion ?? 'incomplete dataset'}</span></div><div className="flex flex-wrap gap-4 text-[11px] font-mono text-muted"><span>return <b className="text-ink">{portfolioBacktest.metrics.totalReturnPct.toFixed(2)}%</b></span><span>Sharpe <b className="text-ink">{portfolioBacktest.metrics.sharpe?.toFixed(2) ?? '—'}</b></span><span>drawdown <b className="text-ink">{portfolioBacktest.metrics.maxDrawdownPct.toFixed(2)}%</b></span><span>trades <b className="text-ink">{portfolioBacktest.metrics.tradeCount}</b></span><span>engine <b className="text-ink">{portfolioBacktest.featureEngineVersion ?? '—'}</b></span></div><table className="data-table min-w-[560px] mt-2"><thead><tr><th className="align-left">PAIR CONTRIBUTION</th><th>TRADES</th><th>PNL</th><th>RETURN</th></tr></thead><tbody>{portfolioBacktest.pairContributions.map((item) => <tr key={item.pairId}><td className="align-left font-mono">{item.pairId}</td><td>{item.tradeCount}</td><td>{item.pnl.toFixed(2)}</td><td>{item.returnPct.toFixed(2)}%</td></tr>)}</tbody></table></section>}
+      <div className="grid grid-cols-[minmax(0,1fr)_330px] gap-3 mt-2.5 min-[1120px]:flex-1 min-[1120px]:min-h-0 max-[1120px]:grid-cols-1"><section className="border border-hairline bg-surface-card rounded-xl min-w-0 overflow-hidden"><div className="flex items-center justify-between gap-4 px-4 py-3 border-b border-hairline"><div><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">PAIR RANKING</span><h2 className="mt-1 text-primary text-sm font-bold">Research score + pair diagnostics</h2></div><span className="text-muted-soft text-[11px] font-mono">{research ? `${restoredResearchAt && !pipeline?.result ? `restored ${new Date(restoredResearchAt).toISOString()} · ` : ''}${research.datasetVersion ?? 'incomplete dataset'} · cutoff ${research.dataCutoff ? new Date(research.dataCutoff).toISOString() : '—'} · ${research.featureEngineVersion ?? '—'}` : 'run a pipeline to populate'}</span></div>{research && <PairRankingTable pairs={research.pairs} ranking={pipeline?.result?.ranking ?? null} selected={selectedPair?.pairId ?? null} onSelect={setSelectedPair} onInspect={inspectPair} />}</section><PairDetailPanel pair={selectedPair} onClose={() => setSelectedPair(null)} onInspect={inspectPair} /></div>
     </div>;
   };
 

@@ -39,6 +39,7 @@ export function buildMarketFrame(input: MarketFrameInput): MarketFrame {
   const started = performance.now();
   const rollingWindow = Math.max(2, Math.trunc(input.rollingWindow ?? 72));
   const wide = buildWideMarketColumns({ ...input, rollingWindow, dataCutoff: input.dataCutoff });
+  const open = symbolMajor(wide.opens, wide.symbols, wide.timestamps.length);
   const close = symbolMajor(wide.closes, wide.symbols, wide.timestamps.length);
   const returns = symbolMajor(wide.returns, wide.symbols, wide.timestamps.length);
   const rollingMean = symbolMajor(wide.rollingMean, wide.symbols, wide.timestamps.length);
@@ -49,6 +50,8 @@ export function buildMarketFrame(input: MarketFrameInput): MarketFrame {
     symbols: wide.symbols,
     timestamps: wide.timestamps,
     symbolIndex,
+    open: open.values,
+    openValid: open.valid,
     close: close.values,
     closeValid: close.valid,
     returns: returns.values,

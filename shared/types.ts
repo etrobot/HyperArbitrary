@@ -84,12 +84,24 @@ export interface PairResearchResult {
   hypothesisCount: number;
   permutationCount: number;
   score: number;
-  returnBasis: 'raw' | 'residual';
+  /**
+   * 连续评分与统计检验分离：所有有足够共同样本的配对都可进入排行，
+   * 本字段说明它是否也达到了严格的跨折统计确认门槛。
+   */
+  validationStatus?: 'validated' | 'provisional' | 'observed';
+  statisticallyValidated?: boolean;
+  /** 默认研究只使用两条腿各自的原始 log return。 */
+  returnBasis: 'raw';
   startTimestamp: number;
   endTimestamp: number;
   // 滚动研究的稳定性特征（一次性扫描时缺省）
   foldsSelected?: number;
   foldsTotal?: number;
+  observedFolds?: number;
+  fdrPassedFolds?: number;
+  permutationEvaluatedFolds?: number;
+  permutationPassedFolds?: number;
+  validationPassedFolds?: number;
   selectionRate?: number;
   lagStability?: number;
   signConsistency?: number;
@@ -104,6 +116,11 @@ export interface PairResearchResult {
     fdrQValue: number;
     permutationP: number;
     hypothesisCount: number;
+    fdrPassed?: boolean;
+    permutationEvaluated?: boolean;
+    permutationPassed?: boolean;
+    validationPassed?: boolean;
+    statisticallyValidated?: boolean;
   }>;
 }
 
@@ -118,6 +135,30 @@ export interface ResearchSummary {
   permutationPassedCount?: number;
   /** 经过跨 fold 稳定性过滤的最终候选数。 */
   stableCandidateCount?: number;
+  /** 有足够共同样本并成功得到连续评分的有序配对数。 */
+  rankedCandidateCount?: number;
+  selectedPairCount?: number;
+  /** 研究轴与统计筛选漏斗；每日研究结果都会填充。 */
+  symbolCount?: number;
+  /** 去重后的无序组合数：N * (N - 1) / 2。 */
+  pairCombinationCount?: number;
+  /** 统计检验覆盖的方向数；每个无序组合包含两个潜在 lead 方向。 */
+  orderedPairCount?: number;
+  pairAxisBuiltCount?: number;
+  pairAxisRejectedByOverlap?: number;
+  pairAxisSampleMin?: number;
+  pairAxisSampleMedian?: number;
+  pairAxisSampleMax?: number;
+  validationPassedCount?: number;
+  pairAxisRejectedSamples?: Array<{
+    leader: string;
+    follower: string;
+    leaderValidBars: number;
+    followerValidBars: number;
+    overlapBars: number;
+    requiredOverlapBars: number;
+    reason: 'insufficient_pair_overlap';
+  }>;
   survivorBias: boolean;
 }
 
@@ -532,7 +573,10 @@ export interface RollingFold {
   hypothesisCount: number;
   fdrPassedCount: number;
   permutationPassedCount: number;
+  validationPassedCount: number;
   candidates: number;
+  /** 本 fold 得到连续评分的有序配对数，不受显著性硬过滤影响。 */
+  rankedCandidates?: number;
   /** 有效收益观测数，分别对应训练、验证和测试窗。 */
   trainValidSamples: number;
   validationValidSamples: number;
@@ -819,6 +863,18 @@ export interface WalkForwardBacktestResult extends PortfolioBacktestResult {
   featureEngineVersion: string;
   trendConfigVersion: string;
   fallbackPolicy: MarketUniverseFallbackPolicy;
+  /** 研究候选与交易触发漏斗，便于区分无配对和无成交。 */
+  selectedPairCount?: number;
+  signalEvaluatedCount?: number;
+  signalTriggeredCount?: number;
+  skippedNoShock?: number;
+  skippedResponseCompleted?: number;
+  skippedCostFloor?: number;
+  skippedPositionLimit?: number;
+  skippedSymbolExposure?: number;
+  skippedInsufficientMargin?: number;
+  openedPairCount?: number;
+  closedTradeCount?: number;
 }
 
 export interface WalkForwardRunView {

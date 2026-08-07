@@ -69,15 +69,63 @@ test('验证窗样本不足时淘汰候选，禁止回退训练结果（退化�
   void HOUR;
 });
 
-test('滚动研究无候选时仍返回完整 completed 形状摘要', () => {
+test('严格检验无人通过时仍返回连续评分排行与验证状态', () => {
   const values = Array.from({ length: 700 }, (_, i) => Math.sin(i * 0.43) * 0.01);
   const result = runRollingResearch({
     series: [{ symbol: 'BTC', bars: makeBars('BTC', values) }, { symbol: 'ETH', bars: makeBars('ETH', values.map((value, i) => value * 0.7 + Math.cos(i) * 0.001)) }],
     config: { lookbackBars: 600, maxLagBars: 4, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
     options: { folds: 2, rollStepBars: 60, seed: 11, trend: false, validationRatio: 0.2 },
   });
-  assert.deepEqual(result.pairs, []);
+  assert.equal(result.pairs.length, 2);
+  assert.ok(result.pairs.every((pair) => pair.validationStatus === 'observed' && pair.statisticallyValidated === false));
+  assert.ok(result.pairs.every((pair) => Number.isFinite(pair.score)));
   assert.ok(result.folds.length >= 1);
   assert.ok(result.summary.hypothesisCount > 0);
+  assert.equal(result.summary.stableCandidateCount, 0);
+  assert.equal(result.summary.rankedCandidateCount, 2);
+  assert.ok(result.folds.every((fold) => fold.rankedCandidates === 2));
   assert.ok(result.dataCutoff > 0);
+});
+
+test('严格 fold 数为零时仍按已评分 fold 聚合真实验证命中率', () => {
+  const { leader, follower } = lagSeries();
+  const result = runRollingResearch({
+    series: [{ symbol: 'BTC', bars: makeBars('BTC', leader) }, { symbol: 'ETH', bars: makeBars('ETH', follower) }],
+    config: { lookbackBars: 600, maxLagBars: 4, minOverlapBars: 120, fdrQ: 1, permutations: 0, trainRatio: 0.6, minLagEdge: 2, maxPairs: 10 },
+    options: { folds: 2, rollStepBars: 80, seed: 7, trend: false, validationRatio: 0.2 },
+  });
+  const pair = result.pairs.find((item) => item.leader === 'BTC' && item.follower === 'ETH');
+  assert.ok(pair);
+  assert.equal(pair!.foldsSelected, 0);
+  assert.ok((pair!.observedFolds ?? 0) > 0);
+  assert.ok(pair!.validationDirectionalAccuracy > 0.5);
+});
+
+test('20 个完整标的始终形成 380 个有序评分候选，再按 score 截取 Top N', () => {
+  const series = Array.from({ length: 20 }, (_, symbolIndex) => ({
+    symbol: `S${symbolIndex}`,
+    bars: makeBars(`S${symbolIndex}`, Array.from({ length: 720 }, (_, index) => Math.sin(index * (0.17 + symbolIndex * 0.003)) * 0.01)),
+  }));
+  const result = runRollingResearch({
+    series,
+    config: { lookbackBars: 600, maxLagBars: 3, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
+    options: { folds: 2, rollStepBars: 60, seed: 23, trend: false, validationRatio: 0.2 },
+  });
+  assert.equal(result.summary.orderedPairCount, 380);
+  assert.equal(result.summary.pairAxisBuiltCount, 380);
+  assert.equal(result.summary.rankedCandidateCount, 380);
+  assert.equal(result.pairs.length, 10);
+  assert.ok(result.pairs.every((pair) => Number.isFinite(pair.score)));
+});
+
+test('滚动研究在不含 BTC 的市场池中保持 raw pair 口径', () => {
+  const { leader, follower } = lagSeries();
+  const result = runRollingResearch({
+    series: [{ symbol: 'SOL', bars: makeBars('SOL', leader) }, { symbol: 'ETH', bars: makeBars('ETH', follower) }],
+    config: { lookbackBars: 600, maxLagBars: 4, minOverlapBars: 120, fdrQ: 1, permutations: 0, trainRatio: .6, minLagEdge: .03, maxPairs: 10 },
+    options: { folds: 2, rollStepBars: 60, seed: 31, trend: false, validationRatio: .2 },
+  });
+  assert.equal(result.summary.orderedPairCount, 2);
+  assert.ok(result.pairs.every((pair) => pair.returnBasis === 'raw'));
+  assert.equal(result.summary.pairAxisBuiltCount, 2);
 });

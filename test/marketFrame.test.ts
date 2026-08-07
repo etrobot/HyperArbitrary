@@ -17,12 +17,15 @@ test('MarketFrame 通过 Polars 确定性排序、pivot 和 log return，并保�
   assert.deepEqual(frame.timestamps, [0, HOUR]);
   const a = frame.symbolIndex.get('A')!;
   const b = frame.symbolIndex.get('B')!;
+  assert.equal(frame.open[a * 2 + 1], 2);
+  assert.equal(frame.openValid[a * 2 + 1], 1);
   assert.equal(frame.close[a * 2 + 1], 2);
   assert.equal(frame.returns[a * 2 + 1], Math.log(2));
   assert.equal(frame.returnValid[a * 2], 0, '首行 return 必须无效');
   assert.equal(frame.funding[a * 2 + 1], 0.001);
   assert.equal(frame.returnValid[b * 2 + 1], 1);
   assert.equal(frame.rollingWindow, 72);
+  assert.match(frame.featureEngineVersion, /polars/i);
   assert.equal(frame.rollingValid[a * 2 + 1], 0, 'rolling 窗口不足时必须无效');
 });
 
