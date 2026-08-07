@@ -109,7 +109,7 @@ export class MarketHistoryRepository {
   }
 
   /**
-   * 用已收盘 15m K 线重建 as-of 前 24 小时成交额。这个值明确是估算值，
+   * 用已收盘 5m K 线重建 as-of 前 24 小时成交额。这个值明确是估算值，
    * 不与 API 的 dayNtlVlm 混用，也不会读取 decisionTime 之后的数据。
    */
   candleNotional24h(asOf: number, limit = 50): Array<{ symbol: string; estimatedNotional: number; barCount: number }> {
@@ -120,8 +120,8 @@ export class MarketHistoryRepository {
       FROM candles
       WHERE interval = ? AND timestamp >= ? AND timestamp < ? AND close_timestamp <= ?
       GROUP BY symbol
-      -- There are exactly 96 possible 15m timestamps in this half-open
-      -- window. The primary key prevents duplicates, so COUNT(*) = 96 is a
+      -- There are exactly 288 possible 5m timestamps in this half-open
+      -- window. The primary key prevents duplicates, so COUNT(*) = 288 is a
       -- strict completeness check and rejects gaps/late listings.
       HAVING COUNT(*) = ?
       ORDER BY estimatedNotional DESC, symbol ASC
@@ -258,7 +258,7 @@ export interface IngestOptions {
   concurrency?: number;
   /** 两次请求之间的最小间隔（毫秒），默认 150。 */
   requestGapMs?: number;
-  /** 最新数据足够新时，要求窗口内至少有多少行才可跳过；默认要求整个窗口的 15m bar 数。 */
+  /** 最新数据足够新时，要求窗口内至少有多少行才可跳过；默认要求整个窗口的 5m bar 数。 */
   minimumBars?: number;
   /** 研究场景下允许较晚上市的 symbol 缺少上市前历史，不重复请求不可存在的数据。 */
   ignorePreListingHistory?: boolean;

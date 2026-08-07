@@ -2,7 +2,7 @@
 
 ## 1. 研究范围
 
-研究对象是 Hyperliquid 永续合约。标准研究使用单次 `metaAndAssetCtxs` 快照中按 `dayNtlVlm` 排序的 Top 50；动态 walk-forward 在每个决策时点使用此前 24 小时的已收盘 15m candle 估算名义成交额，并且只接受恰好 96 根完整 bar 的标的。
+研究对象是 Hyperliquid 永续合约。标准研究使用单次 `metaAndAssetCtxs` 快照中按 `dayNtlVlm` 排序的 Top 50；动态 walk-forward 在每个决策时点使用此前 24 小时的已收盘 5m candle 估算名义成交额，并且只接受恰好 288 根完整 bar 的标的。
 
 - 排除已下架合约；实际不足 50 个时按可用数量运行。
 - 研究入口不再用成交额门槛或 impact spread 提前缩小 Top 50。
@@ -11,13 +11,13 @@
 
 ## 2. 时间粒度与默认窗口
 
-- 主 candle 周期：15m，即每小时 4 根、每天 96 根。
-- 默认研究回看：2880 根，等于 30 天。
-- 默认最大 lag：24 根，等于 6 小时。
-- 默认最小共同样本：960 根，等于 10 天。
-- 默认滚动验证：3 folds；默认前推步长 1344 根，等于 14 天。
-- 最小验证样本：48 根，等于 12 小时。
-- funding 仍按 UTC 整点逐小时结算，不会因 15m 评估而每小时重复计提四次。
+- 主 candle 周期：5m，即每小时 12 根、每天 288 根。
+- 默认研究回看：8640 根，等于 30 天。
+- 默认最大 lag：72 根，等于 6 小时。
+- 默认最小共同样本：2880 根，等于 10 天。
+- 默认滚动验证：3 folds；默认前推步长 4032 根，等于 14 天。
+- 最小验证样本：144 根，等于 12 小时。
+- funding 仍按 UTC 整点逐小时结算，不会因 5m 评估而每小时重复计提十二次。
 
 所有配置字段都以 bar 数保存，展示层再换算为分钟或小时。研究截止时间必须落在已收盘 bar 边界，任何 `dataCutoff` 之后的数据都不可进入研究、选池或回测。
 
@@ -50,7 +50,7 @@ pairCombinationCount = C(N, 2) = N * (N - 1) / 2
 C(N, 2) * 2 * maxLagBars
 ```
 
-Top 50、默认 `maxLagBars = 24` 时为 58,800 个方向/lag 假设。
+Top 50、默认 `maxLagBars = 72` 时为 176,400 个方向/lag 假设。
 
 ## 4. FFT 互相关与 lag 估计
 
@@ -80,16 +80,16 @@ lagEdge = abs(laggedCorrelation) - abs(synchronousCorrelation)
 
 ## 6. 信号与配对仓位
 
-当 leader 的最新已收盘 15m 收益超过滚动波动阈值时生成冲击信号：
+当 leader 的最新已收盘 5m 收益超过滚动波动阈值时生成冲击信号：
 
 - 正向关系：做多 follower、做空 leader；
 - 反向关系：做空 follower、做多 leader；
 - 两腿按 beta 和美元名义价值配比；任一腿不可成交时整组跳过。
 
-信号在判定 bar 之后的下一根 15m bar 才能成交。自动持有期保持真实时间尺度：
+信号在判定 bar 之后的下一根 5m bar 才能成交。自动持有期保持真实时间尺度：
 
 ```text
-maxHoldBars = clamp(2 * lagBars, 16, 96)
+maxHoldBars = clamp(2 * lagBars, 48, 288)
 ```
 
 即默认最短 4 小时、最长 24 小时。止盈止损按 beta 中性价差波动率标定：
@@ -101,11 +101,11 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 
 ## 7. 回测与 Paper Trading
 
-- 每根 15m bar 先平仓、再处理上一根 bar 形成并在本 bar 待成交的开仓意图。
+- 每根 5m bar 先平仓、再处理上一根 bar 形成并在本 bar 待成交的开仓意图。
 - 同一配对持仓期间不得重复开仓；同一标的跨配对按净名义敞口限制。
 - 静态回测使用请求中的配对集合；动态回测只在 selection 的 `effectiveFrom` 之后使用该日排名。
-- 回测按下一根 15m bar 的可成交价格和双边 taker 手续费记账。历史没有可重建的 `impactPxs`，不会伪造历史盘口滑点。
-- Paper Trading 每 15 分钟评估一次，使用实时 impact bid/ask 模拟两腿成交。
+- 回测按下一根 5m bar 的可成交价格和双边 taker 手续费记账。历史没有可重建的 `impactPxs`，不会伪造历史盘口滑点。
+- Paper Trading 每 5 分钟评估一次，使用实时 impact bid/ask 模拟两腿成交。
 - funding 仅在双方对应 UTC 小时样本都存在时结算；缺失小时不回填，也不推进结算水位。
 - 账户权益统一为自由现金 + 已占保证金 + 未实现盈亏；维持保证金不足时模拟强平。
 
@@ -130,6 +130,6 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 
 当前核心版本：
 
-- `lead-lag-research-v6-15m-fft-unordered-adaptive-folds`
-- `lead-lag-portfolio-v7-15m-ranked-selection`
-- `trend-15m-v2`
+- `lead-lag-research-v6-5m-fft-unordered-adaptive-folds`
+- `lead-lag-portfolio-v7-5m-ranked-selection`
+- `trend-5m-v2`

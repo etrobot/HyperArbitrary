@@ -109,11 +109,11 @@ test('回测任务 API 返回 202，完成后命中缓存且 cutoff 变化隔离
   const address = server.address() as AddressInfo;
   const base = `http://127.0.0.1:${address.port}`;
   try {
-    const leader = Array.from({ length: 240 }, (_, i) => Math.sin(i * 0.61) * 0.01);
+    const leader = Array.from({ length: 720 }, (_, i) => Math.sin(i * 0.61) * 0.01);
     const follower = lagPair(leader, 2);
     history.saveCandles([...makeBars('A', leader), ...makeBars('B', follower)]);
     const pair = syntheticPair('A', 'B', leader, follower, 2);
-    const body = { pairs: [pair], startTime: 0, endTime: 240 * BAR, backfill: false, config: { signalZ: 100, trendFilter: 'off' } };
+    const body = { pairs: [pair], startTime: 0, endTime: 720 * BAR, backfill: false, config: { signalZ: 100, trendFilter: 'off' } };
 
     const firstResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal(firstResponse.status, 202);
@@ -133,7 +133,7 @@ test('回测任务 API 返回 202，完成后命中缓存且 cutoff 变化隔离
     assert.equal(cached.id, first.id);
     assert.equal(cached.cacheHit, true);
 
-    const isolatedResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, endTime: 239 * BAR }) });
+    const isolatedResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, endTime: 719 * BAR }) });
     assert.equal(isolatedResponse.status, 202);
     const isolated = await isolatedResponse.json() as { id: string };
     assert.notEqual(isolated.id, first.id);

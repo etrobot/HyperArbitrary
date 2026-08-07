@@ -5,7 +5,7 @@ import { runPortfolioBacktest } from '../backend/src/backtest/portfolioEngine.js
 import { buildBacktestContext } from '../backend/src/backtest/context.js';
 import { BAR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
 
-const GOLDEN_HASH = 'de7a912519534ba26257d07be66f5918bd292e7c1f48e1c1304723b64e15c7da';
+const GOLDEN_HASH = '72b021778960fc32c0d41a67d3f057d6958f089a07441fc9fecc567db69300a9';
 
 test('组合回测交易序列与权益曲线保持 golden 一致', () => {
   const leaderReturns = Array.from({ length: 400 }, (_, i) => Math.sin(i * 0.61) * 0.01 + Math.sin(i * 0.17) * 0.003);
@@ -26,7 +26,7 @@ test('组合回测交易序列与权益曲线保持 golden 一致', () => {
   assert.deepEqual(sharedContextResult.equity, result.equity);
   const payload = JSON.stringify({ trades: result.trades, equity: result.equity });
   assert.equal(createHash('sha256').update(payload).digest('hex'), GOLDEN_HASH);
-  assert.equal(result.trades.length, 19);
-  assert.equal(result.trades[0]?.entryTimestamp, 54 * BAR);
+  assert.equal(result.trades.length, 6);
+  assert.equal(result.trades[0]?.entryTimestamp, 147 * BAR);
   assert.equal(result.trades.at(-1)?.exitReason, 'end_of_data');
 });

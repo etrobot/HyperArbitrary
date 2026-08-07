@@ -2,8 +2,8 @@ export const APP_NAME = 'HyperArbitrary';
 export const APP_VERSION = '0.1.0';
 
 /** Result/cache namespaces. Bump strategy when statistical or trading semantics change. */
-export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v6-15m-fft-unordered-adaptive-folds';
-export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v7-15m-ranked-selection';
+export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v6-5m-fft-unordered-adaptive-folds';
+export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v7-5m-ranked-selection';
 
 export const DEFAULT_PORT = 8000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 60_000;
@@ -14,18 +14,18 @@ export const DEFAULT_MARKET_LIMIT = 50;
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 /** Public bulk market-data archive; avoids the requester-pays S3 asset_ctxs path. */
 export const HYPERLIQUID_MARKET_ARCHIVE_URL = 'https://frequenthippo.ddns.net/wp-content/uploads/hyperliquid_download-data.7z';
-export const HYPERLIQUID_CANDLE_INTERVAL = '15m';
+export const HYPERLIQUID_CANDLE_INTERVAL = '5m';
 export const HYPERLIQUID_REQUEST_TIMEOUT_MS = 15_000;
 /** candleSnapshot 单次最多返回 5000 根 K 线，回补必须分页 */
 export const CANDLE_PAGE_LIMIT = 5000;
 
 export const MINUTE_MS = 60 * 1000;
 export const HOUR_MS = 60 * MINUTE_MS;
-export const BAR_MINUTES = 15;
+export const BAR_MINUTES = 5;
 export const BAR_MS = BAR_MINUTES * MINUTE_MS;
 export const BARS_PER_HOUR = HOUR_MS / BAR_MS;
 export const BARS_PER_DAY = 24 * BARS_PER_HOUR;
-/** 15m bar 年化因子；funding 仍按真实小时结算。 */
+/** 5m bar 年化因子；funding 仍按真实小时结算。 */
 export const BARS_PER_YEAR = 365 * BARS_PER_DAY;
 
 /** Hyperliquid 基础费率档：taker 0.045%、maker 0.015% */
@@ -58,15 +58,15 @@ export const DEFAULT_MAINTENANCE_MARGIN_RATIO = 0.5;
 export const DEFAULT_MAX_SYMBOL_EXPOSURE_PCT = 0.3;
 /** 预期单次收益至少要达到往返成本的倍数，否则不进入可交易集合（STRATEGY.md 7.4） */
 export const COST_FLOOR_MULTIPLE = 3;
-/** 模拟交易随每根已收盘 15m bar 评估；funding 仍只在整点结算。 */
+/** 模拟交易随每根已收盘 5m bar 评估；funding 仍只在整点结算。 */
 export const PAPER_EVALUATION_INTERVAL_MS = BAR_MS;
-/** 研究结果缓存时长：15m 任务不重复重跑 Top 50 置换检验，过期才重新扫描 */
+/** 研究结果缓存时长：5m 任务不重复重跑 Top 50 置换检验，过期才重新扫描 */
 export const DEFAULT_RESEARCH_TTL_MS = 24 * 60 * 60 * 1000;
 /** 模拟交易默认账户名 */
 export const DEFAULT_PAPER_ACCOUNT_NAME = 'HyperArbitrary Paper';
 
 // ---------------------------------------------------------------------------
-// 数据与研究窗口（15m bar，Hyperliquid 24/7）
+// 数据与研究窗口（5m bar，Hyperliquid 24/7）
 // ---------------------------------------------------------------------------
 
 /** 研究窗口：最近 180 天 */
@@ -92,11 +92,11 @@ export const DEFAULT_ROLLING_VALIDATION_RATIO = 0.2;
 export const DEFAULT_ROLLING_FOLDS = 3;
 /** 验证窗样本不足时，判定候选无效所需的最小 bar 数（含 lag+2 缓冲） */
 export const MIN_VALIDATION_BARS = 12 * BARS_PER_HOUR;
-/** 滚动窗口前推步长（15m bar），默认 2 周 */
+/** 滚动窗口前推步长（5m bar），默认 2 周 */
 export const DEFAULT_ROLL_STEP_BARS = 14 * BARS_PER_DAY;
 
 // ---------------------------------------------------------------------------
-// 趋势模块（15m 多尺度，时间跨度保持不变）
+// 趋势模块（5m 多尺度，时间跨度保持不变）
 // ---------------------------------------------------------------------------
 
 /** 短周期：24h / 72h 收益与波动对应的 bar 数。 */
@@ -112,7 +112,7 @@ export const TREND_STRUCTURE_BARS = 14 * BARS_PER_DAY;
 /** 趋势需要的最少有效样本，不足返回 unknown */
 export const TREND_MIN_SAMPLES = 24 * BARS_PER_HOUR;
 /** 趋势配置版本，阈值写入配置以便缓存与复现 */
-export const TREND_CONFIG_VERSION = 'trend-15m-v2';
+export const TREND_CONFIG_VERSION = 'trend-5m-v2';
 
 // ---------------------------------------------------------------------------
 // 组合回测

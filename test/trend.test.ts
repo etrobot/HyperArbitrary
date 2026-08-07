@@ -35,8 +35,11 @@ test('主线主升：持续上行得到 mainline_up 与明确 up 方向', () => 
 });
 
 test('恐慌暴跌：深跌 + 放量得到 panic_crash 与 down 方向', () => {
-  const closes = Array.from({ length: 800 }, (_, i) => i < 792 ? 100 * Math.exp(i * 0.0005) : 100 * Math.exp(792 * 0.0005) * Math.exp(-(i - 792) * 0.05));
-  const profile = buildTrendProfile({ symbol: 'B', timestamp: 799 * BAR, bars: bars('B', closes) });
+  const crashStart = 2376;
+  const closes = Array.from({ length: 2400 }, (_, i) => i < crashStart
+    ? 100 * Math.exp(i * (0.0005 / 3))
+    : 100 * Math.exp(crashStart * (0.0005 / 3)) * Math.exp(-(i - crashStart) * (0.05 / 3)));
+  const profile = buildTrendProfile({ symbol: 'B', timestamp: 2399 * BAR, bars: bars('B', closes) });
   assert.equal(profile.regime, 'panic_crash');
   assert.equal(profile.direction, 'down');
   assert.ok(profile.score < 0);

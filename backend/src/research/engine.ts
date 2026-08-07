@@ -62,7 +62,7 @@ export const DEFAULT_RESEARCH_CONFIG: ResearchConfig = {
 };
 
 /**
- * Number of 15m bars needed to build the requested rolling context. A single
+ * Number of 5m bars needed to build the requested rolling context. A single
  * fold uses the ordinary lookback window; additional folds need one rolling
  * step each plus one extra step so the earliest fold still has a valid
  * training segment.

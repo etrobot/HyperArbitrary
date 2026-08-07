@@ -2,12 +2,12 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { HYPERLIQUID_CANDLE_INTERVAL } from '../../../shared/constants.js';
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 /**
- * 只新增表、不改动已有表的版本跳变。这些版本可以就地升级：新表由上面的
- * `CREATE TABLE IF NOT EXISTS` 建好，升级只需推进版本号，本地已回补的
- * K 线、funding 和快照都不受影响。
+ * 支持就地升级的 schema 版本。绝大多数版本只新增表/列；v12 -> v13
+ * 会保留旧周期 K 线并重建 candles 表默认值，同时迁移仍在使用的 Paper bar 计数。
  *
  * - 1 -> 2：历史 / 研究表
  * - 2 -> 3：模拟交易账本（paper_*）
@@ -16,8 +16,9 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
  * - 9 -> 10：动态回测实时行情门槛与排除标识
  * - 10 -> 11：15m candle 查询索引
  * - 11 -> 12：每日 selection 行情门槛计数
+ * - 12 -> 13：主 candle 周期从 15m 切换为 5m
  */
-const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+const IN_PLACE_UPGRADES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
 export class DatabaseClient {
   readonly db: DatabaseSync;
@@ -33,6 +34,10 @@ export class DatabaseClient {
     this.db.exec('PRAGMA busy_timeout = 8000');
     this.db.exec(SCHEMA_SQL);
     this.migrateSchema();
+    this.db.prepare(`
+      INSERT INTO schema_meta (key, value) VALUES ('candle_interval', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(HYPERLIQUID_CANDLE_INTERVAL);
     // Run-task indexes reference columns added by the v3 -> v4 migration.
     // Create them only after schema migration so an old database can start.
     this.db.exec(`
@@ -65,9 +70,10 @@ export class DatabaseClient {
     if (current < 10) this.migrateTo10();
     if (current < 11) this.migrateTo11();
     if (current < 12) this.migrateTo12();
+    if (current < 13) this.migrateTo13();
 
     let version = current;
-    while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
+    while (version < SCHEMA_VERSION && IN_PLACE_UPGRADES.has(version)) version += 1;
     if (version !== SCHEMA_VERSION) {
       throw new Error(
         `数据库结构版本为 ${current}，当前代码需要 ${SCHEMA_VERSION}。` +
@@ -200,6 +206,92 @@ export class DatabaseClient {
     add('requested_symbol_count');
     add('ready_symbol_count');
     add('excluded_symbol_count');
+  }
+
+  /**
+   * v12 -> v13：主 candle 周期从 15m 改为 5m。
+   *
+   * 旧 15m rows 必须原样保留，不能伪装成 5m；应用层后续只读取/写入 interval=5m。
+   * Paper 账户和开放持仓中的 bar 计数乘以 3，以保持相同的真实时间跨度。
+   */
+  private migrateTo13(): void {
+    this.transaction(() => {
+      const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'candles'").get() as { sql?: string } | undefined;
+      const hasFiveMinuteDefault = /\binterval\b[^,]*DEFAULT\s*['\"]5m['\"]/i.test(row?.sql ?? '');
+      if (!hasFiveMinuteDefault) {
+        this.db.exec(`
+          DROP INDEX IF EXISTS candles_symbol_time_idx;
+          DROP INDEX IF EXISTS candles_interval_symbol_time_idx;
+          ALTER TABLE candles RENAME TO candles_interval_v12;
+          CREATE TABLE candles (
+            symbol TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            close_timestamp INTEGER NOT NULL,
+            interval TEXT NOT NULL DEFAULT '5m',
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL,
+            estimated_notional_volume REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'hyperliquid-candle',
+            PRIMARY KEY (symbol, timestamp, interval)
+          );
+          INSERT INTO candles
+            (symbol, timestamp, close_timestamp, interval, open, high, low, close,
+             volume, estimated_notional_volume, source)
+          SELECT symbol, timestamp, close_timestamp, interval, open, high, low, close,
+                 volume, estimated_notional_volume, source
+          FROM candles_interval_v12;
+          DROP TABLE candles_interval_v12;
+          CREATE INDEX candles_symbol_time_idx ON candles(symbol, timestamp);
+          CREATE INDEX candles_interval_symbol_time_idx ON candles(interval, symbol, timestamp);
+        `);
+      }
+
+      const accounts = this.db.prepare('SELECT id, config_json FROM paper_accounts').all() as Array<{ id: string; config_json: string }>;
+      const updateAccount = this.db.prepare('UPDATE paper_accounts SET config_json = ? WHERE id = ?');
+      for (const account of accounts) {
+        try {
+          const config = JSON.parse(account.config_json) as Record<string, unknown>;
+          let changed = false;
+          if (typeof config.lookbackBars === 'number' && Number.isFinite(config.lookbackBars) && config.lookbackBars > 0) {
+            config.lookbackBars = Math.trunc(config.lookbackBars * 3);
+            changed = true;
+          }
+          if (typeof config.maxHoldBars === 'number' && Number.isFinite(config.maxHoldBars) && config.maxHoldBars > 0) {
+            config.maxHoldBars = Math.trunc(config.maxHoldBars * 3);
+            changed = true;
+          }
+          if (changed) updateAccount.run(JSON.stringify(config), account.id);
+        } catch {
+          // 损坏的旧配置留给仓库默认值兜底，不让 interval 迁移阻止服务启动。
+        }
+      }
+      this.db.exec(`
+        UPDATE paper_positions
+        SET lag_bars = lag_bars * 3, max_hold_bars = max_hold_bars * 3;
+
+        UPDATE research_runs
+        SET status = 'failed', stage = 'interval_migration', error = 'candle interval changed from 15m to 5m; rerun required'
+        WHERE status = 'running';
+        UPDATE backtest_runs
+        SET status = 'failed', stage = 'interval_migration', error = 'candle interval changed from 15m to 5m; rerun required'
+        WHERE status = 'running';
+        UPDATE optimization_runs
+        SET status = 'failed', stage = 'interval_migration', error = 'candle interval changed from 15m to 5m; rerun required'
+        WHERE status = 'running';
+        UPDATE pipeline_runs
+        SET status = 'failed', stage = 'completed', error = 'candle interval changed from 15m to 5m; rerun required'
+        WHERE status IN ('queued', 'running');
+        UPDATE walk_forward_backtest_runs
+        SET status = 'failed', stage = 'completed', error = 'candle interval changed from 15m to 5m; rerun required'
+        WHERE status IN ('queued', 'running');
+        UPDATE data_backfill_runs
+        SET status = 'failed', error = 'candle interval changed from 15m to 5m; rerun required', completed_at = unixepoch('subsec') * 1000
+        WHERE status = 'running';
+      `);
+    });
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

@@ -280,7 +280,7 @@ export interface PaperTradingConfig {
   takeProfitSigmaMult: number;
   /** sigmaSpread * sqrt(maxHoldBars) 的止损倍数，与组合回测一致 */
   stopLossSigmaMult: number;
-  /** null 表示按 clamp(2 * lag, 4, 24) 自动推导 */
+  /** null 表示按 clamp(2 * lag, 4h, 24h) 自动推导 */
   maxHoldBars: number | null;
   /** 信号使用的历史 bar 数 */
   lookbackBars: number;
@@ -498,7 +498,7 @@ export interface DataCoverage {
 }
 
 // ---------------------------------------------------------------------------
-// 趋势模块（15m 多尺度，七类状态软隶属度）
+// 趋势模块（5m 多尺度，七类状态软隶属度）
 // ---------------------------------------------------------------------------
 
 export type TrendRegime =

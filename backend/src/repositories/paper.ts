@@ -547,7 +547,7 @@ export class PaperRepository {
 
   /**
    * 该 bar 是否已经评估过。每次评估必写一份权益快照，所以它的主键就是
-   * 「该 15m bar 已评估」的标记，重复执行不会产生第二笔订单。
+   * 「该 5m bar 已评估」的标记，重复执行不会产生第二笔订单。
    */
   hasEvaluated(accountId: string, barTimestamp: number): boolean {
     const row = this.database.db

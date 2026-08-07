@@ -42,7 +42,7 @@ test('BacktestContext 不把无效 close 转成零收益特征', () => {
   assert.ok(!features.globalIndices.includes(16));
 });
 
-test('BacktestContext 缺 15m bar 不跨缺口构造长收益，且信号波动窗口重新开始', () => {
+test('BacktestContext 缺 5m bar 不跨缺口构造长收益，且信号波动窗口重新开始', () => {
   const values = Array.from({ length: 80 }, () => 0.001);
   const barsA = makeBars('A', values);
   const barsB = makeBars('B', values);

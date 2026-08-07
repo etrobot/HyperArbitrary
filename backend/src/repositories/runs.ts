@@ -101,14 +101,15 @@ export class ResearchRunTaskRepository {
   }
 
   /** 服务重启后恢复最近一次完整研究结果。运行中或损坏的空结果不会冒充历史结果。 */
-  latestCompleted(): RunTask | null {
+  latestCompleted(strategyVersion?: string): RunTask | null {
     const query = this.database.db.prepare(`
       SELECT * FROM research_runs
       WHERE status = 'completed' AND result_json IS NOT NULL AND result_json <> ''
+        AND (? IS NULL OR strategy_version = ?)
       ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?
     `);
     for (let offset = 0; ; offset += 1) {
-      const row = query.get(offset) as TaskRow | undefined;
+      const row = query.get(strategyVersion ?? null, strategyVersion ?? null, offset) as TaskRow | undefined;
       if (!row) return null;
       const task = toTask(row);
       if (task.result !== null && task.result !== undefined) return task;
@@ -154,14 +155,15 @@ export class BacktestRunTaskRepository {
   }
 
   /** 服务重启后恢复最近一次完整回测结果。 */
-  latestCompleted(): RunTask | null {
+  latestCompleted(strategyVersion?: string): RunTask | null {
     const query = this.database.db.prepare(`
       SELECT * FROM backtest_runs
       WHERE status = 'completed' AND result_json IS NOT NULL AND result_json <> ''
+        AND (? IS NULL OR strategy_version = ?)
       ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?
     `);
     for (let offset = 0; ; offset += 1) {
-      const row = query.get(offset) as TaskRow | undefined;
+      const row = query.get(strategyVersion ?? null, strategyVersion ?? null, offset) as TaskRow | undefined;
       if (!row) return null;
       const task = toTask(row);
       if (task.result !== null && task.result !== undefined) return task;

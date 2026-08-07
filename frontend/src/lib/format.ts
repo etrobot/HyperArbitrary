@@ -29,7 +29,7 @@ export function tone(value: number | null | undefined): string {
   return value === null || value === undefined ? '' : value > 0 ? 'positive' : value < 0 ? 'negative' : '';
 }
 
-/** 将 15m bar 数（含 FFT 插值得到的小数 bar）显示为实际时长。 */
+/** 将 5m bar 数（含 FFT 插值得到的小数 bar）显示为实际时长。 */
 export function lagDuration(bars: number | null | undefined): string {
   if (bars === null || bars === undefined || !Number.isFinite(bars)) return '—';
   const totalMinutes = Math.max(0, Math.round(bars * BAR_MINUTES));

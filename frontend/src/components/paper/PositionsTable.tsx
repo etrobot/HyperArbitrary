@@ -26,6 +26,6 @@ export function PositionsTable({ positions, onClose, busy }: Props) {
         <td><button className="text-button" disabled={busy} onClick={() => onClose(position.pairKey)}><XCircle size={13} /> CLOSE</button></td>
       </tr>)}</tbody>
     </table>
-    {positions.length === 0 && <div className="empty-state"><Layers size={19} /><span>没有开放的配对仓位。每根已收盘 15m bar 评估一次冲击信号。</span></div>}
+    {positions.length === 0 && <div className="empty-state"><Layers size={19} /><span>没有开放的配对仓位。每根已收盘 5m bar 评估一次冲击信号。</span></div>}
   </div>;
 }

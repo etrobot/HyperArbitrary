@@ -12,7 +12,7 @@ export function createDataRouter(
 ): Router {
   const router = Router();
 
-  // 首页详情面板使用的轻量 15m K 线查询；只读本地已回补数据，不在点击时触发长时间回补。
+  // 首页详情面板使用的轻量 5m K 线查询；只读本地已回补数据，不在点击时触发长时间回补。
   router.get('/candles', (request, response, next) => {
     try {
       const symbol = typeof request.query.symbol === 'string' ? request.query.symbol.trim() : '';

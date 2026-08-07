@@ -16,13 +16,13 @@ import {
   PaperTradingService,
   type PaperResearchProvider,
 } from '../backend/src/services/paperTrading.js';
-import { BAR_MS, HOUR_MS, SIGNAL_MIN_VOLATILITY_SAMPLES } from '../shared/constants.js';
+import { BAR_MS, BARS_PER_HOUR, HOUR_MS, SIGNAL_MIN_VOLATILITY_SAMPLES } from '../shared/constants.js';
 
 const BAR = BAR_MS;
 const HOUR = HOUR_MS;
-const BARS = 60;
+const BARS = 15 * BARS_PER_HOUR;
 
-/** 整点也是合法的 15m 边界，并便于验证按整小时结算的 funding。 */
+/** 整点也是合法的 5m 边界，并便于验证按整小时结算的 funding。 */
 function alignedNow(): number {
   return Math.floor(Date.now() / HOUR) * HOUR;
 }
@@ -111,7 +111,7 @@ function pairResult(leader: string, follower: string, relationSign: 1 | -1 = 1):
 }
 
 /**
- * 写入 `bars` 根已收盘 15m K 线，最后一根正好是 `barTimestamp - BAR`。
+ * 写入 `bars` 根已收盘 5m K 线，最后一根正好是 `barTimestamp - BAR`。
  * 历史部分做 ±0.1% 的锯齿以产生非零波动率，`shockPct` 施加在最后一根上。
  */
 function seedCandles(
@@ -214,7 +214,7 @@ test('冲击触发后按 beta 中性开出双腿仓位，两腿手续费与滑�
     const context = buildBacktestContext({
       series: ['BTC', 'ETH'].map((symbol) => ({
         symbol,
-        bars: harness.history.candles([symbol], barTimestamp - 100 * BAR, barTimestamp),
+        bars: harness.history.candles([symbol], barTimestamp - BARS * BAR, barTimestamp),
       })),
       dataCutoff: barTimestamp,
     });
@@ -348,7 +348,7 @@ test('funding 按小时逐笔结算，缺数据的小时不推进水位也不回
   }
 });
 
-test('四根 15m bar 内 funding 只在 UTC 整点结算一次', async () => {
+test('十二根 5m bar 内 funding 只在 UTC 整点结算一次', async () => {
   const barTimestamp = alignedNow();
   const harness = setup();
   try {
@@ -362,7 +362,7 @@ test('四根 15m bar 内 funding 只在 UTC 整点结算一次', async () => {
       { symbol: 'ETH', timestamp: barTimestamp + HOUR, fundingRate: 0.0002 },
     ]);
 
-    for (let bar = 1; bar < 4; bar += 1) {
+    for (let bar = 1; bar < BARS_PER_HOUR; bar += 1) {
       seedCandles(harness.history, 'BTC', 100, barTimestamp + bar * BAR);
       seedCandles(harness.history, 'ETH', 50, barTimestamp + bar * BAR);
       const interim = await harness.service.evaluate({ now: barTimestamp + bar * BAR });
@@ -441,7 +441,7 @@ test('不利价差触发止损平仓', async () => {
   }
 });
 
-test('超时窗口按实际 4–24 小时换算成 15m bars 平仓', async () => {
+test('超时窗口按实际 4–24 小时换算成 5m bars 平仓', async () => {
   const barTimestamp = alignedNow();
   const harness = setup();
   try {
@@ -450,7 +450,7 @@ test('超时窗口按实际 4–24 小时换算成 15m bars 平仓', async () =>
     await harness.service.evaluate({ now: barTimestamp });
 
     const maxHold = resolveMaxHoldBars(1, null);
-    assert.equal(maxHold, 16);
+    assert.equal(maxHold, 4 * BARS_PER_HOUR);
 
     let closed = 0;
     for (let bar = 1; bar <= maxHold; bar += 1) {
@@ -458,7 +458,7 @@ test('超时窗口按实际 4–24 小时换算成 15m bars 平仓', async () =>
       seedCandles(harness.history, 'ETH', 50, barTimestamp + bar * BAR);
       const result = await harness.service.evaluate({ now: barTimestamp + bar * BAR });
       closed += result.closed.length;
-      if (bar < maxHold) assert.equal(result.closed.length, 0, `第 ${bar} 根 15m bar 不应平仓`);
+      if (bar < maxHold) assert.equal(result.closed.length, 0, `第 ${bar} 根 5m bar 不应平仓`);
     }
     assert.equal(closed, 1);
     assert.equal(harness.repository.trades(harness.service.account()!.id)
@@ -572,7 +572,7 @@ test('信号只读已收盘 bar，正在形成的 bar 不产生开仓', async ()
       estimatedNotionalVolume: 130_000,
     }]);
 
-    const result = await harness.service.evaluate({ now: barTimestamp + 10 * 60 * 1000 });
+    const result = await harness.service.evaluate({ now: barTimestamp + 2 * 60 * 1000 });
     assert.equal(result.opened.length, 0);
     assert.equal(result.skipped[0]?.reason, 'no_signal');
   } finally {

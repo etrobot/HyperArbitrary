@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildMarketFrame } from '../backend/src/frames/marketFrame.js';
 import type { CandleBar } from '../shared/types.js';
-import { BAR_MS } from '../shared/constants.js';
+import { BAR_MS, TREND_SHORT_BARS } from '../shared/constants.js';
 
 const BAR = BAR_MS;
 function bar(symbol: string, timestamp: number, close: number): CandleBar {
@@ -25,19 +25,21 @@ test('MarketFrame 通过 Polars 确定性排序、pivot 和 log return，并保�
   assert.equal(frame.returnValid[a * 2], 0, '首行 return 必须无效');
   assert.equal(frame.funding[a * 2 + 1], 0.001);
   assert.equal(frame.returnValid[b * 2 + 1], 1);
-  assert.equal(frame.rollingWindow, 288);
+  assert.equal(frame.rollingWindow, TREND_SHORT_BARS[1]);
   assert.match(frame.featureEngineVersion, /polars/i);
   assert.equal(frame.rollingValid[a * 2 + 1], 0, 'rolling 窗口不足时必须无效');
 });
 
 test('MarketFrame rolling mean/std 的窗口边界由 Polars 契约固定', () => {
-  const candles = Array.from({ length: 320 }, (_, i) => bar('A', i * BAR, Math.exp(i * .00025)));
+  const rollingWindow = TREND_SHORT_BARS[1];
+  const candleCount = rollingWindow + 32;
+  const candles = Array.from({ length: candleCount }, (_, i) => bar('A', i * BAR, Math.exp(i * .00025)));
   const frame = buildMarketFrame({ candles });
   const index = frame.symbolIndex.get('A')!;
-  assert.equal(frame.rollingValid[index * 320 + 288], 1);
-  assert.equal(frame.rollingValid[index * 320 + 287], 0);
-  assert.ok(Number.isFinite(frame.rollingMean[index * 320 + 288]!));
-  assert.ok(frame.rollingStd[index * 320 + 288]! >= 0);
+  assert.equal(frame.rollingValid[index * candleCount + rollingWindow], 1);
+  assert.equal(frame.rollingValid[index * candleCount + rollingWindow - 1], 0);
+  assert.ok(Number.isFinite(frame.rollingMean[index * candleCount + rollingWindow]!));
+  assert.ok(frame.rollingStd[index * candleCount + rollingWindow]! >= 0);
 });
 
 test('MarketFrame 使用调用方指定的 rolling window', () => {

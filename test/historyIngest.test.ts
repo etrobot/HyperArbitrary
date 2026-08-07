@@ -7,7 +7,7 @@ import {
   HistoryIngestService,
   MarketHistoryRepository,
 } from '../backend/src/services/klineIngest.js';
-import { BAR_MS, BARS_PER_DAY, HOUR_MS } from '../shared/constants.js';
+import { BAR_MS, BARS_PER_DAY, BARS_PER_HOUR, HOUR_MS } from '../shared/constants.js';
 
 const BAR = BAR_MS;
 const HOUR = HOUR_MS;
@@ -141,7 +141,7 @@ test('读取旧库中同一小时的毫秒抖动 funding 时合并而不使任�
   }
 });
 
-test('1h 与 15m candle 混存时所有行情读取只返回 15m', () => {
+test('旧 15m/1h 与 5m candle 混存时所有行情读取只返回 5m', () => {
   const now = alignedNow();
   const { database, repository } = setup(now);
   try {
@@ -155,6 +155,11 @@ test('1h 与 15m candle 混存时所有行情读取只返回 15m', () => {
         (symbol, timestamp, close_timestamp, interval, open, high, low, close, volume, estimated_notional_volume)
       VALUES (?, ?, ?, '1h', ?, ?, ?, ?, ?, ?)
     `).run('MIXED', timestamp, timestamp + HOUR - 1, 200, 202, 198, 201, 20, 4_020);
+    database.db.prepare(`
+      INSERT INTO candles
+        (symbol, timestamp, close_timestamp, interval, open, high, low, close, volume, estimated_notional_volume)
+      VALUES (?, ?, ?, '15m', ?, ?, ?, ?, ?, ?)
+    `).run('MIXED', timestamp, timestamp + 15 * 60_000 - 1, 300, 302, 298, 301, 30, 9_030);
 
     const rows = repository.candles(['MIXED'], timestamp, now);
     assert.equal(rows.length, 1);
@@ -191,14 +196,14 @@ test('扩展更早窗口只补齐缺口且不重复计数', async () => {
     const endTime = now;
     await ingest.backfillSymbols(['AAA'], { startTime: endTime - 12 * HOUR, endTime, concurrency: 1, requestGapMs: 0 });
     const summary = await ingest.backfillSymbols(['AAA'], { startTime: endTime - 48 * HOUR, endTime, concurrency: 1, requestGapMs: 0 });
-    assert.equal(summary.candlesSaved, 48 * 4);
-    assert.equal(repository.candles(['AAA'], endTime - 48 * HOUR, endTime).length, 48 * 4);
+    assert.equal(summary.candlesSaved, 48 * BARS_PER_HOUR);
+    assert.equal(repository.candles(['AAA'], endTime - 48 * HOUR, endTime).length, 48 * BARS_PER_HOUR);
   } finally {
     database.close();
   }
 });
 
-test('最新 15m 数据足够新时，不因市场较晚上市而重复回补历史窗口', async () => {
+test('最新 5m 数据足够新时，不因市场较晚上市而重复回补历史窗口', async () => {
   const now = alignedNow();
   const { database, repository, client, ingest } = setup(now);
   try {

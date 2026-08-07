@@ -7,7 +7,7 @@
 ```text
 Top 50 symbols
   -> C(N,2) unordered combinations
-  -> pair-local 15m log returns
+  -> pair-local 5m log returns
   -> signed lag scan
   -> score + validation status
   -> ranked selection
@@ -30,15 +30,15 @@ pairCombinationCount = N * (N - 1) / 2
 hypothesisCount per fold = C(N,2) * 2 * maxLagBars
 ```
 
-完整 Top 50 对应 1225 个评分候选；默认最大 lag 24 根时，每 fold 有 58,800 个方向/lag 统计假设。
+完整 Top 50 对应 1225 个评分候选；默认最大 lag 72 根时，每 fold 有 176,400 个方向/lag 统计假设。
 
 ## 3. 数据准备
 
-- candle 周期固定为 15m。
+- candle 周期固定为 5m。
 - 每个 symbol 先独立计算连续 log return。
 - 每个 `{A,B}` 只保留双方都有效的共同时间戳。
-- 任何 15m 缺口都会切断连续收益段，不跨缺口构造长收益。
-- 所有正式读取过滤 `candles.interval = '15m'`。
+- 任何 5m 缺口都会切断连续收益段，不跨缺口构造长收益。
+- 所有正式读取过滤 `candles.interval = '5m'`。
 - `dataCutoff` 之后或尚未收盘的 bar 不进入矩阵。
 
 `MarketFrame` 使用 Polars 完成排序、pivot、收益和 rolling 特征，交易撮合、仓位与权益仍由 TypeScript 状态机处理。
@@ -82,10 +82,10 @@ lookbackBars
 
 ## 7. 回测语义
 
-- 信号只读取已收盘 bar，在下一根 15m bar 成交。
+- 信号只读取已收盘 bar，在下一根 5m bar 成交。
 - 先平仓再开仓，多配对共享现金和权益。
 - 单标的净敞口、总名义敞口、最大持仓数和手续费预留统一限制。
-- 自动持有期为 16–96 根 15m bar，即真实 4–24 小时。
+- 自动持有期为 48–288 根 5m bar，即真实 4–24 小时。
 - funding 只在 UTC 整点结算一次，缺失样本不回填。
 - 动态回测只允许当日 selection 在其 `effectiveFrom` 后开仓，并保留 universe/research/selection 归因。
 
@@ -146,14 +146,14 @@ closedTradeCount
 - 不含 BTC 的市场池可以恢复注入的 Lead-Lag。
 - 修改或删除 BTC 数据不改变其他两腿的 pair-local 结果。
 - 同一 `{A,B}` 不出现反向重复行。
-- 所有生产 candle 查询均强制只返回 15m。
-- 24 小时成交额必须有完整 96 根 15m bar。
-- 四根 15m bar 内 funding 只结算一次。
+- 所有生产 candle 查询均强制只返回 5m。
+- 24 小时成交额必须有完整 288 根 5m bar。
+- 十二根 5m bar 内 funding 只结算一次。
 - 静态、动态、Paper 和 worker 测试及两份 TypeScript typecheck 全部通过。
 
 当前版本：
 
 ```text
-lead-lag-research-v6-15m-fft-unordered-adaptive-folds
-lead-lag-portfolio-v7-15m-ranked-selection
+lead-lag-research-v6-5m-fft-unordered-adaptive-folds
+lead-lag-portfolio-v7-5m-ranked-selection
 ```

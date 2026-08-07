@@ -13,7 +13,7 @@ import {
   TREND_MIN_SAMPLES,
 } from '../../../shared/constants.js';
 
-export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-polars-v3-15m';
+export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-polars-v3-5m';
 
 export interface BacktestContext {
   readonly symbols: string[];
@@ -211,7 +211,7 @@ export function getBacktestPairFeatures(context: BacktestContext, pair: PairRese
   const signalVolatility = new Float64Array(leaderReturns.length);
   let segmentStart = 0;
   for (let i = 0; i < leaderReturns.length; i += 1) {
-    // `returnGlobal` is built in 15m segments. A discontinuity is encoded
+    // `returnGlobal` is built in 5m segments. A discontinuity is encoded
     // by a non-consecutive global index; restart the volatility window there.
     if (i > 0) {
       const previousTimestamp = context.timestamps[returnGlobal[i - 1]!]!;

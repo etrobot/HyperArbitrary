@@ -243,11 +243,11 @@ export function runDynamicPortfolioBacktest(input: {
     if (!selectedPairCount) {
       result.warnings.push('每日研究没有产生可评分配对，因此未启动动态组合回测');
     } else if (!context.timestamps.length) {
-      result.warnings.push(`已选择 ${selectedPairCount} 个配对，但入选标的没有加载到可用的 15m K 线`);
+      result.warnings.push(`已选择 ${selectedPairCount} 个配对，但入选标的没有加载到可用的 5m K 线`);
     } else {
       const first = context.timestamps[0];
       const last = context.timestamps.at(-1);
-      result.warnings.push(`15m K 线与动态回测区间不重叠：requested=[${new Date(input.startTime).toISOString()}, ${new Date(input.endTime).toISOString()})，available=[${first === undefined ? '—' : new Date(first).toISOString()}, ${last === undefined ? '—' : new Date(last).toISOString()}]`);
+      result.warnings.push(`5m K 线与动态回测区间不重叠：requested=[${new Date(input.startTime).toISOString()}, ${new Date(input.endTime).toISOString()})，available=[${first === undefined ? '—' : new Date(first).toISOString()}, ${last === undefined ? '—' : new Date(last).toISOString()}]`);
     }
     return result;
   }
@@ -348,7 +348,7 @@ export function runDynamicPortfolioBacktest(input: {
     // B. funding、止盈止损和超时；position 中保存的 runtime 永远不随每日换榜改变。
     for (let i = open.length - 1; i >= 0; i -= 1) {
       const position = at(open, i);
-      // 15m 时间轴上 funding 仍只在 UTC 整点结算一次，不能四根 bar 重复计提。
+      // 5m 时间轴上 funding 仍只在 UTC 整点结算一次，不能十二根 bar 重复计提。
       if (timestamp % HOUR_MS === 0) {
         const leaderRate = fundingBySymbol.get(position.pair.pair.leader)?.get(timestamp);
         const followerRate = fundingBySymbol.get(position.pair.pair.follower)?.get(timestamp);

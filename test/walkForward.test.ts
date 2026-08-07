@@ -23,7 +23,7 @@ test('官方 asset_ctxs CSV 解析字段、单位并拒绝重复记录', () => {
   assert.throws(() => parseAssetCtxArchiveCsv({ date: '20260805', text: 'timestamp,symbol,dayNtlVlm\n1,A,1\n1,A,2\n' }), /重复/);
 });
 
-test('candle_notional_24h 只选 as-of 前完整 96 根 15m bar，且排序确定', () => {
+test('candle_notional_24h 只选 as-of 前完整 288 根 5m bar，且排序确定', () => {
   const database = new DatabaseClient(':memory:');
   const history = new MarketHistoryRepository(database);
   const asOf = 48 * HOUR;

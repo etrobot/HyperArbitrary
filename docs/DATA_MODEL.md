@@ -6,7 +6,7 @@
 metaAndAssetCtxs
   -> markets / market_snapshots / asset_context_snapshots / market_rankings
 
-candleSnapshot(interval=15m) -> candles
+candleSnapshot(interval=5m)  -> candles
 fundingHistory               -> funding_rates
 
 candles + funding_rates
@@ -21,7 +21,7 @@ candles + funding_rates
 
 ## 2. Schema 版本
 
-当前 `SCHEMA_VERSION = 12`。启动时会读取 `schema_meta.schema_version`，支持的旧版本按迁移顺序升级；未知或不兼容结构直接报错，不会依赖 `CREATE TABLE IF NOT EXISTS` 猜测旧表形态。
+当前 `SCHEMA_VERSION = 13`。启动时会读取 `schema_meta.schema_version`，支持的旧版本按迁移顺序升级；未知或不兼容结构直接报错，不会依赖 `CREATE TABLE IF NOT EXISTS` 猜测旧表形态。
 
 v11 的 candle 主键和索引显式包含 `interval`：
 
@@ -30,7 +30,7 @@ PRIMARY KEY (symbol, timestamp, interval)
 INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
 ```
 
-生产 candle 主路径只写入和读取 `interval = '15m'`。主键保留 `interval` 是结构保护：即使人工导入其他周期，也不能混入覆盖率、成交额、研究或回测。开发库中的旧小时 candle 已清空。
+生产 candle 主路径只写入和读取 `interval = '5m'`。主键保留 `interval` 是结构保护：旧 15m/1h 数据会原样保留，但不能混入覆盖率、成交额、研究或回测。v13 同时迁移 Paper 中按 bar 保存的时长，保持真实时间尺度不变。
 
 ## 3. 市场快照
 
@@ -50,7 +50,7 @@ INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
 
 按快照保存 `dayNtlVlm` Top 50 的 symbol、rank、mark price 和 impact spread。rank 只表示排序，不代表已经通过执行成本检查。
 
-## 4. 15m Candles
+## 4. 5m Candles
 
 ### `candles`
 
@@ -59,7 +59,7 @@ INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
 | `symbol` | Hyperliquid 合约名 |
 | `timestamp` | bar 开始时间，UTC 毫秒 |
 | `close_timestamp` | bar 结束时间，用于排除未收盘 bar |
-| `interval` | 主路径固定为 `15m` |
+| `interval` | 主路径固定为 `5m` |
 | `open/high/low/close` | OHLC |
 | `volume` | 基础资产成交量 |
 | `estimated_notional_volume` | `volume * (high + low + close) / 3` 的估算名义成交额 |
@@ -67,14 +67,14 @@ INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
 
 写入使用 `(symbol, timestamp, interval)` 幂等 upsert。查询区间统一为 `[startTime, endTime)`，并按 `close_timestamp <= dataCutoff` 排除形成中的 bar。
 
-Hyperliquid candle 请求固定使用 `15m`。单次返回受 5000 根限制，回补器分页并复用 upsert，因此重复任务不会制造重复 bar。动态市场池先只回补全量候选的 candle；每日 selection 冻结后，再只为实际入选标的回补 funding。
+Hyperliquid candle 请求固定使用 `5m`。单次返回受 5000 根限制，回补器分页并复用 upsert，因此重复任务不会制造重复 bar。动态市场池先只回补全量候选的 candle；每日 selection 冻结后，再只为实际入选标的回补 funding。
 
 ### 24 小时 as-of 成交额
 
-动态市场池从 `asOf - 24h` 到 `asOf` 汇总 `estimated_notional_volume`。一个标的必须恰好有 96 根不同的 15m bar 才能进入当日排行：
+动态市场池从 `asOf - 24h` 到 `asOf` 汇总 `estimated_notional_volume`。一个标的必须恰好有 288 根不同的 5m bar 才能进入当日排行：
 
 ```text
-HAVING COUNT(*) = 96
+HAVING COUNT(*) = 288
 ```
 
 该检查会排除缺口和较晚上市标的。结果是 candle 派生估算值，不等同于实时 API 的 `dayNtlVlm`。
@@ -85,7 +85,7 @@ HAVING COUNT(*) = 96
 
 按 `(symbol, timestamp)` 保存逐小时 `funding_rate`。Hyperliquid 返回时间可能有毫秒抖动，写入和读取均归一到 UTC 小时桶；同一小时多条旧记录会合并平均。
 
-15m candle 不改变资金费率结算频率：回测和 Paper Trading 只在 UTC 整点处理一次。双腿任一小时样本缺失时不回填当前值，也不推进该持仓的 `funding_settled_through`。
+5m candle 不改变资金费率结算频率：回测和 Paper Trading 只在 UTC 整点处理一次。双腿任一小时样本缺失时不回填当前值，也不推进该持仓的 `funding_settled_through`。
 
 ## 6. 研究与回测运行
 
@@ -120,15 +120,15 @@ selection 只能在 `effectiveFrom` 之后开仓，不能把后来发现的配�
 
 - `paper_accounts`：现金、权益累计项、状态和配置。
 - `paper_positions`：一行保存一个配对的两腿、保证金、funding 水位和 sigma TP/SL。
-- `paper_orders`：`(account_id, bar_timestamp, pair_key)` 唯一，保证同一 15m bar 幂等。
+- `paper_orders`：`(account_id, bar_timestamp, pair_key)` 唯一，保证同一 5m bar 幂等。
 - `paper_trades`：开平仓、两腿价格、手续费、滑点、funding、PnL 和退出原因。
-- `paper_equity_snapshots`：每个已评估 15m bar 的账户权益。
+- `paper_equity_snapshots`：每个已评估 5m bar 的账户权益。
 
 服务重启后账户和开放持仓从 SQLite 恢复；没有账户时调度器不会创建订单状态。
 
 ## 9. 覆盖率与可复现性
 
-`GET /api/data/coverage` 按 15m 自然网格检查每个 symbol 的缺口、首尾时间和已收盘 bar。数据完整时根据明确排序后的行生成 `datasetVersion`；数据、截止时间或算法版本变化都会隔离缓存。
+`GET /api/data/coverage` 按 5m 自然网格检查每个 symbol 的缺口、首尾时间和已收盘 bar。数据完整时根据明确排序后的行生成 `datasetVersion`；数据、截止时间或算法版本变化都会隔离缓存。
 
 每次正式研究和回测至少记录：
 

@@ -133,7 +133,7 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
   });
 
   router.get('/runs/latest', (_request, response) => {
-    return response.json(researchRepo?.latestCompleted() ?? null);
+    return response.json(researchRepo?.latestCompleted(RESEARCH_STRATEGY_VERSION) ?? null);
   });
 
   router.get('/runs/:id', async (request, response, next) => {
@@ -240,7 +240,7 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
   });
 
   router.get('/runs/latest', (_request, response) => {
-    return response.json(backtestRepo?.latestCompleted() ?? null);
+    return response.json(backtestRepo?.latestCompleted(PORTFOLIO_STRATEGY_VERSION) ?? null);
   });
 
   router.get('/runs/:id', async (request, response, next) => {

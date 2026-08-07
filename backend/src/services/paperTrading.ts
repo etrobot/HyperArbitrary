@@ -121,7 +121,7 @@ function roundSize(size: number, szDecimals: number): number {
  * 缓存版研究结果来源。
  *
  * Top 50 一次扫描包含 `C(N,2)` 个组合、每组合若干正负 lag 假设和置换检验；
- * 每根 15m bar 都重扫没有意义。默认 24 小时才重扫一次，
+ * 每根 5m bar 都重扫没有意义。默认 24 小时才重扫一次，
  * 结果落在 `research_runs`。
  */
 export class CachedResearchProvider implements PaperResearchProvider {
@@ -140,7 +140,7 @@ export class CachedResearchProvider implements PaperResearchProvider {
     const symbols = snapshot.rankings.map((item) => item.symbol);
     if (symbols.length < 2) return { pairs: [], generatedAt: null };
 
-    // The cutoff is part of the cache contract. 15m alignment keeps the TTL
+    // The cutoff is part of the cache contract. 5m alignment keeps the TTL
     // cache reusable within one closed-bar boundary.
     const endTime = alignToBar(Date.now());
     const startTime = endTime - (config.lookbackBars + config.maxLagBars + 24 * BARS_PER_HOUR) * BAR_MS;
@@ -413,7 +413,7 @@ export class PaperTradingService {
   }
 
   // -------------------------------------------------------------------------
-  // 15m bar 评估
+  // 5m bar 评估
   // -------------------------------------------------------------------------
 
   async evaluate(options?: { now?: number }): Promise<PaperEvaluationResult> {
@@ -1000,7 +1000,7 @@ export class PaperTradingService {
       if (!leaderMarket || !followerMarket) { skip(pair, 'missing_price', null); continue; }
 
       const returns = this.pairReturns(pair, barTimestamp, config.lookbackBars, context);
-      // 最近一根已收盘 bar 必须就是上一个 15m bar，否则是陈旧数据。
+      // 最近一根已收盘 bar 必须就是上一个 5m bar，否则是陈旧数据。
       if (!returns || returns.lastTimestamp < barTimestamp - BAR_MS) {
         skip(pair, 'insufficient_history', null);
         continue;
@@ -1028,7 +1028,7 @@ export class PaperTradingService {
       if (!signal.triggered) { skip(pair, 'no_signal', signal.z); continue; }
 
       if (config.trendFilter !== 'off') {
-        // Paper 在当前 15m 边界评估上一根已收盘 bar；barTimestamp 本身通常还没有
+        // Paper 在当前 5m 边界评估上一根已收盘 bar；barTimestamp 本身通常还没有
         // candle，因此趋势必须与冲击信号使用同一个 lastTimestamp。
         const profile = context && latestGlobalIndex !== undefined
           ? trendProfileFromContext(context, pair.follower, latestGlobalIndex)

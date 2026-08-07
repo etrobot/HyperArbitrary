@@ -89,7 +89,12 @@ export class PipelineManager {
   }
 
   latest(): PipelineRunView | null {
-    return this.repository.latest();
+    const run = this.repository.latest();
+    if (run?.result && (
+      run.result.research.strategyVersion !== RESEARCH_STRATEGY_VERSION
+      || (run.result.portfolioBacktest && run.result.portfolioBacktest.strategyVersion !== PORTFOLIO_STRATEGY_VERSION)
+    )) return null;
+    return run;
   }
 
   cancel(id: string): boolean {

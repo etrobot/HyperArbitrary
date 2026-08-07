@@ -62,7 +62,7 @@ export function inspectCandleReadiness(input: {
 /**
  * 数据集覆盖统计与 dataset version。
  *
- * 增量判断不能只靠 MIN/MAX（中间缺 bar 会被误判为已覆盖），而必须按 15m
+ * 增量判断不能只靠 MIN/MAX（中间缺 bar 会被误判为已覆盖），而必须按 5m
  * 自然网格检查每个预期点。缺口只统计已完整收盘的 bar
  * （t + BAR_MS <= endTime - drift），避免把正在形成的最后一根当成缺口。
  */

@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -73,7 +73,7 @@ export const SCHEMA_SQL = `
     symbol TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     close_timestamp INTEGER NOT NULL,
-    interval TEXT NOT NULL DEFAULT '15m',
+    interval TEXT NOT NULL DEFAULT '5m',
     open REAL NOT NULL,
     high REAL NOT NULL,
     low REAL NOT NULL,
@@ -177,7 +177,7 @@ export const SCHEMA_SQL = `
     UNIQUE (account_id, pair_key)
   );
 
-  -- (account_id, bar_timestamp, pair_key) 唯一：15m 评估任务的幂等由约束保证，
+  -- (account_id, bar_timestamp, pair_key) 唯一：5m 评估任务的幂等由约束保证，
   -- 而不是应用层判断。
   CREATE TABLE IF NOT EXISTS paper_orders (
     id TEXT PRIMARY KEY,

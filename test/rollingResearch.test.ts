@@ -43,14 +43,14 @@ test('滚动研究同一 seed 结果可复现', () => {
 });
 
 test('滚动研究为请求的多折保留滚动历史，不静默退化为单折', () => {
-  const values = Array.from({ length: 1800 }, (_, i) => Math.sin(i * 0.37) * 0.01);
+  const values = Array.from({ length: 5400 }, (_, i) => Math.sin(i * 0.37) * 0.01);
   const result = runRollingResearch({
     series: [
       { symbol: 'BTC', bars: makeBars('BTC', values) },
       { symbol: 'ETH', bars: makeBars('ETH', values.map((value, i) => value * 0.8 + Math.cos(i * 0.11) * 0.0002)) },
     ],
-    config: { lookbackBars: 720, maxLagBars: 4, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
-    options: { folds: 3, rollStepBars: 60, seed: 19, trend: false, validationRatio: 0.2 },
+    config: { lookbackBars: 2160, maxLagBars: 4, minOverlapBars: 360, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
+    options: { folds: 3, rollStepBars: 180, seed: 19, trend: false, validationRatio: 0.2 },
   });
   assert.equal(result.folds.length, 3);
 });
@@ -106,12 +106,12 @@ test('严格 fold 数为零时仍按已评分 fold 聚合真实验证命中率',
 test('20 个完整标的形成 190 个无序评分组合，方向由双向 lag 扫描推断', () => {
   const series = Array.from({ length: 20 }, (_, symbolIndex) => ({
     symbol: `S${symbolIndex}`,
-    bars: makeBars(`S${symbolIndex}`, Array.from({ length: 720 }, (_, index) => Math.sin(index * (0.17 + symbolIndex * 0.003)) * 0.01)),
+    bars: makeBars(`S${symbolIndex}`, Array.from({ length: 2160 }, (_, index) => Math.sin(index * (0.17 + symbolIndex * 0.003)) * 0.01)),
   }));
   const result = runRollingResearch({
     series,
-    config: { lookbackBars: 600, maxLagBars: 3, minOverlapBars: 120, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
-    options: { folds: 2, rollStepBars: 60, seed: 23, trend: false, validationRatio: 0.2 },
+    config: { lookbackBars: 1800, maxLagBars: 3, minOverlapBars: 360, fdrQ: 0, permutations: 0, maxPairs: 10, minLagEdge: 2 },
+    options: { folds: 2, rollStepBars: 180, seed: 23, trend: false, validationRatio: 0.2 },
   });
   assert.equal(result.summary.pairCombinationCount, 190);
   assert.equal(result.summary.pairAxisBuiltCount, 190);

@@ -19,7 +19,7 @@ test('覆盖完整时得到 dataset version，重复数据版本不变', () => {
   const a = computeCoverage({ rows, symbols: ['A'], requestedStart: start, requestedEnd: end });
   const b = computeCoverage({ rows, symbols: ['A'], requestedStart: start, requestedEnd: end });
   assert.equal(a.complete, true);
-  // 48 小时的 15m bar；末端形成中/传输中的两根不计入 expected。
+  // 48 小时的 5m bar；末端形成中/传输中的两根不计入 expected。
   assert.equal(a.symbols[0]!.coverageRatio >= 0.9, true);
   assert.equal(a.datasetVersion !== null, true);
   assert.equal(a.datasetVersion, b.datasetVersion);
@@ -36,12 +36,12 @@ test('数据变化后 dataset version 变化，重复数据不变化', () => {
   assert.notEqual(changedCoverage.datasetVersion, a.datasetVersion);
 });
 
-test('中间缺 bar 时按 15m 网格发现缺口，而不是只凭 MIN/MAX 误判覆盖', () => {
+test('中间缺 bar 时按 5m 网格发现缺口，而不是只凭 MIN/MAX 误判覆盖', () => {
   const start = 1_728_000_000_000;
   const end = start + 72 * HOUR;
   const rows = bars(start, end).filter((r) => {
     const i = Math.floor((r.timestamp - start) / BAR);
-    return i !== 120 && i !== 121; // 挖掉中间两根 15m bar
+    return i !== 120 && i !== 121; // 挖掉中间两根 5m bar
   });
   const coverage = computeCoverage({ rows, symbols: ['A'], requestedStart: start, requestedEnd: end });
   const symbol = coverage.symbols[0]!;
@@ -50,7 +50,7 @@ test('中间缺 bar 时按 15m 网格发现缺口，而不是只凭 MIN/MAX 误�
   assert.equal(coverage.datasetVersion, null);
 });
 
-test('数据不足单个完整 15m bar 时记为空缺而非误判', () => {
+test('数据不足单个完整 5m bar 时记为空缺而非误判', () => {
   const start = 1_728_000_000_000;
   const end = start + 2 * BAR;
   const coverage = computeCoverage({ rows: [], symbols: ['A'], requestedStart: start, requestedEnd: end });

@@ -50,4 +50,4 @@ export interface MarketFrame {
   };
 }
 
-export const FEATURE_ENGINE_VERSION = 'market-frame-polars-v4-15m-open-return-funding';
+export const FEATURE_ENGINE_VERSION = 'market-frame-polars-v4-5m-open-return-funding';

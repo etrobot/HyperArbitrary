@@ -130,7 +130,14 @@ export class WalkForwardManager {
 
   get(id: string): WalkForwardRunView | null { return this.repository.get(id); }
   latestActive(): WalkForwardRunView | null { return this.repository.latestActive(); }
-  latest(): WalkForwardRunView | null { return this.repository.latest(); }
+  latest(): WalkForwardRunView | null {
+    const run = this.repository.latest();
+    if (run?.result && (
+      run.result.researchStrategyVersion !== RESEARCH_STRATEGY_VERSION
+      || run.result.backtestStrategyVersion !== PORTFOLIO_STRATEGY_VERSION
+    )) return null;
+    return run;
+  }
   selections(id: string): DailyPairSelectionSnapshot[] { return this.repository.selections(id); }
   universes(id: string): DailyMarketUniverseSnapshot[] { return this.repository.universes(id); }
 
@@ -227,15 +234,15 @@ export class WalkForwardManager {
       const knownSymbols = this.history.knownSymbolsAtOrBefore(decisionTime);
       if (!knownSymbols.length) return unavailable('candle_notional_24h', 'unavailable', '数据库没有已知历史市场，无法重建 candle_notional_24h 市场池');
       const rows = this.history.candleNotional24h(decisionTime, 50);
-      if (rows.length < 2) return unavailable('candle_notional_24h', 'unavailable', `没有至少两个拥有完整前 ${BARS_PER_DAY} 根已收盘 15m K 线的市场`);
+      if (rows.length < 2) return unavailable('candle_notional_24h', 'unavailable', `没有至少两个拥有完整前 ${BARS_PER_DAY} 根已收盘 5m K 线的市场`);
       const symbols = rows.map((row) => row.symbol);
       const notionals = Object.fromEntries(rows.map((row) => [row.symbol, row.estimatedNotional]));
       const coverage = rows.length / Math.max(1, Math.min(50, knownSymbols.length));
-      return fromRows({ requested: request.marketUniverseMode, actual: 'candle_notional_24h', symbols, notionals, capturedAt: null, ageMs: null, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由已收盘 15m candle 重建，不是历史 dayNtlVlm' });
+      return fromRows({ requested: request.marketUniverseMode, actual: 'candle_notional_24h', symbols, notionals, capturedAt: null, ageMs: null, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由已收盘 5m candle 重建，不是历史 dayNtlVlm' });
     };
 
     const officialUniverse = async (): Promise<DailyMarketUniverseSnapshot> => {
-      // Hyperliquid exposes the recent 5000 15m bars directly. Keep the
+      // Hyperliquid exposes the recent 5000 5m bars directly. Keep the
       // multi-gigabyte mirror lazy and use those bars for the recent window.
       if (decisionTime >= utcDayStart(Date.now() - RECENT_API_CUTOFF_MS)) return candleUniverse();
       const archive = await this.archive.universeAtOrBefore(decisionTime, 50, request.maxArchiveAgeMs ?? DEFAULT_MAX_ARCHIVE_AGE_MS);
@@ -425,9 +432,9 @@ export class WalkForwardManager {
       const researchConfig: ResearchConfig = { ...DEFAULT_RESEARCH_CONFIG, ...(request.researchConfig ?? {}) };
       const requiredBars = requiredResearchBars(researchConfig, options);
       // 日期控件的结束日按“包含该日”传入，常会落到未来的下一个 UTC 00:00。
-      // 所有研究、回补与交易统一裁到最近一个完整收盘 15m bar，避免未来 cutoff。
+      // 所有研究、回补与交易统一裁到最近一个完整收盘 5m bar，避免未来 cutoff。
       const dataEndTime = Math.min(request.endTime, Math.floor(Date.now() / BAR_MS) * BAR_MS);
-      if (dataEndTime <= request.startTime) throw new Error('回测区间尚无完整收盘的 15m K 线');
+      if (dataEndTime <= request.startTime) throw new Error('回测区间尚无完整收盘的 5m K 线');
       if (dataEndTime < request.endTime) warnings.push(`请求结束时间包含尚未收盘时段，实际数据截止已对齐到 ${new Date(dataEndTime).toISOString()}`);
       const dates = decisionCalendar(request.startTime, dataEndTime);
       if (!dates.length) throw new Error('回测区间没有 UTC 日决策点');
