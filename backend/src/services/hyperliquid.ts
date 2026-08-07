@@ -1,5 +1,5 @@
 import type { AssetContext, MarketMetadata } from '../../../shared/types.js';
-import { CANDLE_PAGE_LIMIT, HYPERLIQUID_REQUEST_TIMEOUT_MS } from '../../../shared/constants.js';
+import { BAR_MS, CANDLE_PAGE_LIMIT, HYPERLIQUID_CANDLE_INTERVAL, HYPERLIQUID_REQUEST_TIMEOUT_MS, HOUR_MS } from '../../../shared/constants.js';
 
 const INFO_RATE_LIMIT_WEIGHT = 1_200;
 const INFO_RATE_LIMIT_REFILL_PER_MS = INFO_RATE_LIMIT_WEIGHT / 60_000;
@@ -11,12 +11,12 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function requestedHours(body: Record<string, unknown>): number {
+function requestedRows(body: Record<string, unknown>, intervalMs: number): number {
   const request = body.req as Record<string, unknown> | undefined;
   const startTime = Number(request?.startTime ?? body.startTime);
   const endTime = Number(request?.endTime ?? body.endTime);
   if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) return 1;
-  return Math.max(1, Math.ceil((endTime - startTime) / (60 * 60 * 1_000)));
+  return Math.max(1, Math.ceil((endTime - startTime) / intervalMs));
 }
 
 /**
@@ -24,9 +24,8 @@ function requestedHours(body: Record<string, unknown>): number {
  * 这里按一页可能返回的最大条数预留权重，避免并发分页把 IP 限额打满。
  */
 function estimatedInfoWeight(body: Record<string, unknown>): number {
-  const hours = requestedHours(body);
-  if (body.type === 'candleSnapshot') return 20 + Math.ceil(Math.min(hours, CANDLE_PAGE_LIMIT) / 60);
-  if (body.type === 'fundingHistory') return 20 + Math.ceil(Math.min(hours, FUNDING_PAGE_LIMIT) / 20);
+  if (body.type === 'candleSnapshot') return 20 + Math.ceil(Math.min(requestedRows(body, BAR_MS), CANDLE_PAGE_LIMIT) / 60);
+  if (body.type === 'fundingHistory') return 20 + Math.ceil(Math.min(requestedRows(body, HOUR_MS), FUNDING_PAGE_LIMIT) / 20);
   return 20;
 }
 
@@ -221,7 +220,7 @@ export class HyperliquidClient {
   async candleSnapshot(symbol: string, startTime: number, endTime: number): Promise<unknown[]> {
     const result = await this.info<unknown>({
       type: 'candleSnapshot',
-      req: { coin: symbol, interval: '1h', startTime, endTime },
+      req: { coin: symbol, interval: HYPERLIQUID_CANDLE_INTERVAL, startTime, endTime },
     });
     if (!Array.isArray(result)) throw new Error(`Hyperliquid candleSnapshot 返回格式无效：${symbol}`);
     return result;

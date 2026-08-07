@@ -18,6 +18,14 @@ import type {
   ResearchResult,
   RollingFold,
 } from '../../shared/types';
+import {
+  DEFAULT_FDR_Q,
+  DEFAULT_LOOKBACK_BARS,
+  DEFAULT_MAX_LAG_BARS,
+  DEFAULT_MIN_OVERLAP_BARS,
+  DEFAULT_PERMUTATIONS,
+  DEFAULT_TRAIN_RATIO,
+} from '../../shared/constants';
 import { Sidebar, type AppView } from './components/layout/Sidebar';
 import { Topbar } from './components/layout/Topbar';
 import { money } from './lib/format';
@@ -54,8 +62,14 @@ const DEFAULT_BACKTEST_CONFIG: PortfolioBacktestConfig = {
 };
 
 const DEFAULT_RESEARCH_CONFIG: Partial<ResearchConfig> = {
-  lookbackBars: 720, maxLagBars: 6, minOverlapBars: 240, trainRatio: 0.6,
-  fdrQ: 0.1, permutations: 200, maxPairs: 50, minLagEdge: 0.03,
+  lookbackBars: DEFAULT_LOOKBACK_BARS,
+  maxLagBars: DEFAULT_MAX_LAG_BARS,
+  minOverlapBars: DEFAULT_MIN_OVERLAP_BARS,
+  trainRatio: DEFAULT_TRAIN_RATIO,
+  fdrQ: DEFAULT_FDR_Q,
+  permutations: DEFAULT_PERMUTATIONS,
+  maxPairs: 50,
+  minLagEdge: 0.03,
 };
 
 const PAGE_TITLES: Record<AppView, string> = { markets: 'MARKETS', research: 'LEAD-LAG LAB', backtest: 'BACKTEST', paper: 'PAPER TRADING' };
@@ -285,7 +299,7 @@ export default function App(): ReactElement {
     const folds: RollingFold[] = research && 'folds' in research ? (research as ResearchResult & { folds: RollingFold[] }).folds : [];
     const portfolioBacktest = pipeline?.result?.portfolioBacktest ?? persistedBacktest;
     return <div className="p-2 min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col min-[1120px]:overflow-hidden">
-      <section className="flex items-center justify-between gap-5 mt-4 px-4 py-3 border border-hairline bg-surface-card rounded-lg min-[1120px]:mt-1 max-[820px]:flex-col max-[820px]:items-start"><div className="flex items-center gap-3.5 flex-wrap"><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">SCAN SETTINGS</span><label className="text-muted text-[11px] font-mono whitespace-nowrap">LOOKBACK <input type="number" value={researchConfig.lookbackBars} min={240} max={2000} onChange={(event) => setResearchConfig({ ...researchConfig, lookbackBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">MAX LAG <input type="number" value={researchConfig.maxLagBars} min={1} max={24} onChange={(event) => setResearchConfig({ ...researchConfig, maxLagBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /> h</label><label className="text-muted text-[11px] font-mono whitespace-nowrap">FDR Q <input type="number" value={researchConfig.fdrQ} min={0.01} max={1} step={0.01} onChange={(event) => setResearchConfig({ ...researchConfig, fdrQ: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">PERMUTATIONS <input type="number" value={researchConfig.permutations} min={0} max={1000} step={50} onChange={(event) => setResearchConfig({ ...researchConfig, permutations: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label></div><p className="m-0 text-muted-soft text-[11px]">Top 50 snapshot locked per run · {markets?.eligibleCount ?? '—'} markets</p></section>
+      <section className="flex items-center justify-between gap-5 mt-4 px-4 py-3 border border-hairline bg-surface-card rounded-lg min-[1120px]:mt-1 max-[820px]:flex-col max-[820px]:items-start"><div className="flex items-center gap-3.5 flex-wrap"><span className="text-primary font-medium text-[11px] font-mono tracking-[.15em]">SCAN SETTINGS</span><label className="text-muted text-[11px] font-mono whitespace-nowrap">LOOKBACK BARS <input type="number" value={researchConfig.lookbackBars} min={240} max={10000} onChange={(event) => setResearchConfig({ ...researchConfig, lookbackBars: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">MAX LAG BARS <input type="number" value={researchConfig.maxLagBars} min={1} max={96} onChange={(event) => setResearchConfig({ ...researchConfig, maxLagBars: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">FDR Q <input type="number" value={researchConfig.fdrQ} min={0.01} max={1} step={0.01} onChange={(event) => setResearchConfig({ ...researchConfig, fdrQ: Number(event.target.value) })} className="w-14 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label><label className="text-muted text-[11px] font-mono whitespace-nowrap">PERMUTATIONS <input type="number" value={researchConfig.permutations} min={0} max={1000} step={50} onChange={(event) => setResearchConfig({ ...researchConfig, permutations: Number(event.target.value) })} className="w-16 px-1 py-1 border border-hairline bg-surface-elevated text-ink text-[11px] font-mono rounded-md" /></label></div><p className="m-0 text-muted-soft text-[11px]">Top 50 snapshot locked per run · {markets?.eligibleCount ?? '—'} markets · 1 bar = 15m</p></section>
       {renderPipelineStatus()}
       {renderReadiness()}
       <section className="grid grid-cols-5 gap-2.5 pt-2.5 max-[520px]:grid-cols-2"><div className="metric-card"><small>HYPOTHESES TESTED</small><strong>{research?.summary.hypothesisCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>FDR PASSED</small><strong className="text-accent-emerald">{research?.summary.fdrPassedCount ?? '—'}</strong><span>q ≤ {research?.config.fdrQ ?? researchConfig.fdrQ}</span></div><div className="metric-card"><small>PERMUTATION PASSED</small><strong>{research?.summary.permutationPassedCount ?? '—'}</strong><span>all folds</span></div><div className="metric-card"><small>RANKED PAIRS</small><strong>{research?.summary.rankedCandidateCount ?? research?.pairs.length ?? '—'}</strong><span>{research ? `${research.summary.stableCandidateCount ?? 0} strictly validated` : 'continuous score'}</span></div><div className="metric-card"><small>EXCLUDED SYMBOLS</small><strong>{pipeline?.excludedSymbols.length ?? '—'}</strong><span>readiness</span></div></section>

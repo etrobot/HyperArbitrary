@@ -263,7 +263,7 @@ export class PipelineManager {
       structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_funnel_completed', operation: 'pipeline', pipelineRunId: id, researchRunId, hypothesisCount: research.summary.hypothesisCount, fdrPassedCount: research.summary.fdrPassedCount, permutationPassedCount: research.summary.permutationPassedCount, stableCandidateCount: research.pairs.length });
 
       if (!research.pairs.length) {
-        if (partialFailure) warnings.push(`行情回补任务 ${backfillStatus}，但研究正常完成且没有稳定候选。`);
+        if (partialFailure) warnings.push(`行情回补任务 ${backfillStatus}，但研究正常完成且没有可评分配对（共同样本不足）。`);
         const emptyResult: PipelineResult = { research, ranking: [], portfolioBacktest: null, warnings };
         this.update(id, { status: partialFailure ? 'partial_failed' : 'completed_empty', stage: 'completed', progress: 1, result: emptyResult, warnings });
         structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_empty', operation: 'pipeline', pipelineRunId: id, researchRunId, stableCandidateCount: 0 });

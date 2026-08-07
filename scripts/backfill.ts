@@ -52,7 +52,7 @@ try {
   let symbols = explicitSymbols;
   if (all && symbols.length === 0) {
     const markets = new MarketRepository(database);
-    const service = new MarketDataService(client, markets, 0, config.ranking);
+    const service = new MarketDataService(client, markets, 0);
     const snapshot = await service.rankings(true);
     symbols = snapshot.rankings.map((item) => item.symbol);
     console.log(`成交额 Top ${snapshot.eligibleCount} 个合约（universe ${snapshot.universeCount}）`);

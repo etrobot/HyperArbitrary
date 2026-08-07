@@ -1,7 +1,7 @@
 import { DEFAULT_MARKET_LIMIT } from '../../../shared/constants.js';
 import type { MarketRankingSnapshot } from '../../../shared/types.js';
 import type { MarketRepository } from '../repositories/markets.js';
-import { buildTopVolumeRankings, type RankingFilters } from './ranking.js';
+import { buildTopVolumeRankings } from './ranking.js';
 import type { HyperliquidClient } from './hyperliquid.js';
 
 export class MarketDataService {
@@ -11,7 +11,6 @@ export class MarketDataService {
     private readonly hyperliquid: HyperliquidClient,
     private readonly repository: MarketRepository,
     private readonly snapshotTtlMs: number,
-    private readonly filters: Partial<RankingFilters> = {},
   ) {}
 
   async rankings(forceRefresh = false): Promise<MarketRankingSnapshot> {
@@ -45,8 +44,6 @@ export class MarketDataService {
     const rankings = buildTopVolumeRankings({
       markets,
       contexts,
-      // 研究与前端排行固定使用成交额 Top 50；门槛参数只保留给旧的
-      // buildVolumeRankings 执行池函数，不得缩小研究样本。
       limit: DEFAULT_MARKET_LIMIT,
     });
     return this.repository.saveSnapshot({ markets, contexts, rankings });

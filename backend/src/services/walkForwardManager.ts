@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 
 import {
+  BAR_MS,
+  BARS_PER_DAY,
+  CANDLE_PAGE_LIMIT,
   HOUR_MS,
   PORTFOLIO_STRATEGY_VERSION,
   RESEARCH_STRATEGY_VERSION,
@@ -36,7 +39,7 @@ import { FEATURE_ENGINE_VERSION } from '../frames/types.js';
 import { AssetCtxArchiveProvider } from './assetCtxArchive.js';
 
 const DAY_MS = 24 * HOUR_MS;
-const RECENT_API_CUTOFF_MS = 5000 * HOUR_MS;
+const RECENT_API_CUTOFF_MS = CANDLE_PAGE_LIMIT * BAR_MS;
 const DEFAULT_MAX_SNAPSHOT_AGE_MS = DAY_MS;
 const DEFAULT_MAX_ARCHIVE_AGE_MS = 31 * DAY_MS;
 
@@ -224,15 +227,15 @@ export class WalkForwardManager {
       const knownSymbols = this.history.knownSymbolsAtOrBefore(decisionTime);
       if (!knownSymbols.length) return unavailable('candle_notional_24h', 'unavailable', '数据库没有已知历史市场，无法重建 candle_notional_24h 市场池');
       const rows = this.history.candleNotional24h(decisionTime, 50);
-      if (rows.length < 2) return unavailable('candle_notional_24h', 'unavailable', '没有至少两个拥有完整前 24 根已收盘 K 线的市场');
+      if (rows.length < 2) return unavailable('candle_notional_24h', 'unavailable', `没有至少两个拥有完整前 ${BARS_PER_DAY} 根已收盘 15m K 线的市场`);
       const symbols = rows.map((row) => row.symbol);
       const notionals = Object.fromEntries(rows.map((row) => [row.symbol, row.estimatedNotional]));
       const coverage = rows.length / Math.max(1, Math.min(50, knownSymbols.length));
-      return fromRows({ requested: request.marketUniverseMode, actual: 'candle_notional_24h', symbols, notionals, capturedAt: null, ageMs: null, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由已收盘 1h candle 重建，不是历史 dayNtlVlm' });
+      return fromRows({ requested: request.marketUniverseMode, actual: 'candle_notional_24h', symbols, notionals, capturedAt: null, ageMs: null, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由已收盘 15m candle 重建，不是历史 dayNtlVlm' });
     };
 
     const officialUniverse = async (): Promise<DailyMarketUniverseSnapshot> => {
-      // Hyperliquid exposes the recent 5000 hourly bars directly. Keep the
+      // Hyperliquid exposes the recent 5000 15m bars directly. Keep the
       // multi-gigabyte mirror lazy and use those bars for the recent window.
       if (decisionTime >= utcDayStart(Date.now() - RECENT_API_CUTOFF_MS)) return candleUniverse();
       const archive = await this.archive.universeAtOrBefore(decisionTime, 50, request.maxArchiveAgeMs ?? DEFAULT_MAX_ARCHIVE_AGE_MS);
@@ -316,7 +319,7 @@ export class WalkForwardManager {
     this.assertActive(runId, signal);
     const researchConfig: ResearchConfig = { ...DEFAULT_RESEARCH_CONFIG, ...(request.researchConfig ?? {}) };
     const rollingOptions = request.rollingOptions ?? {};
-    const researchStart = decisionTime - requiredBars * HOUR_MS;
+    const researchStart = decisionTime - requiredBars * BAR_MS;
     structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_started', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseMode: universe.actualSource ?? universe.source, marketUniverseId: universe.id, marketUniverseHash: universe.hash, requestedSymbolCount: universe.symbols.length, dataCutoff: decisionTime });
     const rawBars = this.history.candles(universe.symbols, researchStart, decisionTime);
     const bars = rawBars.filter((bar) => bar.timestamp < decisionTime && bar.closeTimestamp <= decisionTime);
@@ -376,7 +379,7 @@ export class WalkForwardManager {
       .slice(0, request.topPairsPerDay);
     const observationCount = pairs.filter((pair) => pair.statisticallyValidated !== true).length;
     if (observationCount) warnings.push(`Top ${pairs.length} 中有 ${observationCount} 个配对尚未达到严格跨折统计确认；已保留连续评分与排序状态用于 walk-forward 回测`);
-    structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_completed', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseId: universe.id, researchRunId, requestedSymbolCount: universe.symbols.length, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, hypothesisCount: researchResult.summary.hypothesisCount, fdrPassedCount: researchResult.summary.fdrPassedCount, permutationPassedCount: researchResult.summary.permutationPassedCount ?? 0, validationPassedCount: researchResult.summary.validationPassedCount ?? 0, symbolCount: researchResult.summary.symbolCount ?? readySymbols.length, orderedPairCount: researchResult.summary.orderedPairCount ?? readySymbols.length * Math.max(0, readySymbols.length - 1), pairAxisBuiltCount: researchResult.summary.pairAxisBuiltCount ?? 0, pairAxisRejectedByOverlap: researchResult.summary.pairAxisRejectedByOverlap ?? 0, pairAxisSampleMin: researchResult.summary.pairAxisSampleMin ?? 0, pairAxisSampleMedian: researchResult.summary.pairAxisSampleMedian ?? 0, pairAxisSampleMax: researchResult.summary.pairAxisSampleMax ?? 0, stableCandidateCount: researchResult.summary.stableCandidateCount ?? researchResult.pairs.length, selectedPairCount: pairs.length, dataCutoff: decisionTime });
+    structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_completed', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseId: universe.id, researchRunId, requestedSymbolCount: universe.symbols.length, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, hypothesisCount: researchResult.summary.hypothesisCount, fdrPassedCount: researchResult.summary.fdrPassedCount, permutationPassedCount: researchResult.summary.permutationPassedCount ?? 0, validationPassedCount: researchResult.summary.validationPassedCount ?? 0, symbolCount: researchResult.summary.symbolCount ?? readySymbols.length, pairCombinationCount: researchResult.summary.pairCombinationCount ?? readySymbols.length * Math.max(0, readySymbols.length - 1) / 2, pairAxisBuiltCount: researchResult.summary.pairAxisBuiltCount ?? 0, pairAxisRejectedByOverlap: researchResult.summary.pairAxisRejectedByOverlap ?? 0, pairAxisSampleMin: researchResult.summary.pairAxisSampleMin ?? 0, pairAxisSampleMedian: researchResult.summary.pairAxisSampleMedian ?? 0, pairAxisSampleMax: researchResult.summary.pairAxisSampleMax ?? 0, stableCandidateCount: researchResult.summary.stableCandidateCount ?? researchResult.pairs.length, selectedPairCount: pairs.length, dataCutoff: decisionTime });
     if (!pairs.length) {
       return empty('empty', [...warnings, '研究完成但没有可评分配对：共同样本不足或 pair axis 为空'], { researchRunId, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, datasetVersion: coverage.datasetVersion });
     }
@@ -422,12 +425,15 @@ export class WalkForwardManager {
       const researchConfig: ResearchConfig = { ...DEFAULT_RESEARCH_CONFIG, ...(request.researchConfig ?? {}) };
       const requiredBars = requiredResearchBars(researchConfig, options);
       // 日期控件的结束日按“包含该日”传入，常会落到未来的下一个 UTC 00:00。
-      // 所有研究、回补与交易统一裁到最近一个完整收盘小时，避免结果显示未来 cutoff。
-      const dataEndTime = Math.min(request.endTime, Math.floor(Date.now() / HOUR_MS) * HOUR_MS);
-      if (dataEndTime <= request.startTime) throw new Error('回测区间尚无完整收盘的 1h K 线');
+      // 所有研究、回补与交易统一裁到最近一个完整收盘 15m bar，避免未来 cutoff。
+      const dataEndTime = Math.min(request.endTime, Math.floor(Date.now() / BAR_MS) * BAR_MS);
+      if (dataEndTime <= request.startTime) throw new Error('回测区间尚无完整收盘的 15m K 线');
       if (dataEndTime < request.endTime) warnings.push(`请求结束时间包含尚未收盘时段，实际数据截止已对齐到 ${new Date(dataEndTime).toISOString()}`);
       const dates = decisionCalendar(request.startTime, dataEndTime);
       if (!dates.length) throw new Error('回测区间没有 UTC 日决策点');
+      // 决策日向下对齐到 UTC 00:00，可能早于用户选择的日内 startTime。
+      // 预热必须从首个实际决策点向前计算，否则首日会平白少掉数小时研究历史。
+      const historyStart = dates[0]! - requiredBars * BAR_MS;
       this.repository.addEvent(runId, 'decision_calendar_built', { requestedDays: dates.length, firstDecisionTime: dates[0], lastDecisionTime: dates.at(-1), requestedEndTime: request.endTime, dataEndTime });
       const savedUniverses = new Map(this.repository.universes(runId).map((universe) => [universe.decisionTime, universe]));
       const savedSelections = new Map(this.repository.selections(runId).map((selection) => [selection.decisionTime, selection]));
@@ -473,10 +479,10 @@ export class WalkForwardManager {
       if (request.backfill !== false && symbolsToBackfill.size) {
         const symbols = [...symbolsToBackfill];
         if (symbols.length) {
-          const backfillStart = request.startTime - requiredBars * HOUR_MS;
           const inspectedSymbols = [...(readinessSymbols.size ? readinessSymbols : symbolsToBackfill)];
+          const readinessUpdateEvery = Math.max(1, Math.ceil(symbols.length / 20));
           readiness = inspectCandleReadiness({
-            bars: this.history.candles(inspectedSymbols, backfillStart, dataEndTime),
+            bars: this.history.candles(inspectedSymbols, historyStart, dataEndTime),
             symbols: inspectedSymbols,
             requiredBars,
             endTime: dataEndTime,
@@ -484,13 +490,15 @@ export class WalkForwardManager {
           excludedSymbols = excludedFromReadiness(readiness);
           this.repository.update(runId, { stage: 'data_readiness', progress: 0.02, readiness, excludedSymbols });
           backfillSummary = await this.ingest.backfillSymbols(symbols, {
-            startTime: backfillStart,
+            startTime: historyStart,
             endTime: dataEndTime,
             minimumBars: requiredBars,
             ignorePreListingHistory: true,
+            includeFunding: false,
             onSymbolCompleted: (_result, completed, total) => {
+              if (completed < total && completed % readinessUpdateEvery !== 0) return;
               readiness = inspectCandleReadiness({
-                bars: this.history.candles(inspectedSymbols, backfillStart, dataEndTime),
+                bars: this.history.candles(inspectedSymbols, historyStart, dataEndTime),
                 symbols: inspectedSymbols,
                 requiredBars,
                 endTime: dataEndTime,
@@ -508,11 +516,10 @@ export class WalkForwardManager {
         }
       }
       if (readiness) {
-        const backfillStart = request.startTime - requiredBars * HOUR_MS;
         const failedSymbols = new Set((backfillSummary?.results ?? []).filter((item) => item.error).map((item) => item.symbol));
         const inspectedSymbols = [...(readinessSymbols.size ? readinessSymbols : symbolsToBackfill)];
         readiness = inspectCandleReadiness({
-          bars: this.history.candles(inspectedSymbols, backfillStart, dataEndTime),
+          bars: this.history.candles(inspectedSymbols, historyStart, dataEndTime),
           symbols: inspectedSymbols,
           requiredBars,
           endTime: dataEndTime,
@@ -555,7 +562,17 @@ export class WalkForwardManager {
       const involvedSymbols = [...new Set(schedule.flatMap((selection) => selection.pairs.flatMap((pair) => [pair.pair.leader, pair.pair.follower])))];
       this.repository.addEvent(runId, 'daily_selection_frozen', { selectedPairCount: schedule.reduce((sum, selection) => sum + selection.pairs.length, 0), decisionDays: schedule.length });
       this.repository.update(runId, { stage: 'portfolio_backtest', progress: 0.78, warnings });
-      const backtestStart = request.startTime - requiredBars * HOUR_MS;
+      const backtestStart = historyStart;
+      if (request.backfill !== false && involvedSymbols.length) {
+        const fundingBackfill = await this.ingest.backfillSymbols(involvedSymbols, {
+          startTime: backtestStart,
+          endTime: dataEndTime,
+          includeCandles: false,
+          includeFunding: true,
+          ignorePreListingHistory: true,
+        });
+        if (fundingBackfill.failed) warnings.push(`${fundingBackfill.failed} 个入选市场 funding 回补失败；缺失小时按回测缺失口径处理`);
+      }
       const bars = this.history.candles(involvedSymbols, backtestStart, dataEndTime);
       const barsBySymbol = groupCandles(bars);
       const series: BacktestSeries[] = involvedSymbols.map((symbol) => ({ symbol, bars: barsBySymbol.get(symbol) ?? [], funding: this.history.funding(symbol, backtestStart, dataEndTime) }));

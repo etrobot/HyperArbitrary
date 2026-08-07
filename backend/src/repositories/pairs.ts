@@ -16,12 +16,13 @@ interface RunRow {
 /**
  * 研究运行的持久化。
  *
- * 模拟交易每小时都要一份可交易配对集合，但一次 Top 50 扫描包含
- * `N * (N-1) * maxLagBars` 个假设和置换检验，按小时重跑既慢又没有意义
- * （1h 级关系不会每小时变化）。这里把最近一次结果落到 `research_runs`，
+ * 模拟交易每根 15m bar 都要一份可交易配对集合，但一次 Top 50 扫描包含
+ * `C(N,2) * 2 * maxLagBars` 个方向/lag 假设和置换检验，每根 bar 重跑成本过高。
+ * 这里把最近一次结果落到 `research_runs`，
  * 由调用方用 TTL 决定何时重扫。
  *
- * 首版只保存 run 级别的结果 JSON；`pair_rankings` 明细表留给后续阶段。
+ * 标准研究保存 run 级完整结果 JSON；动态每日 selection 另存到
+ * `daily_pair_rankings`，两条持久化路径职责分离。
  */
 export class ResearchRunRepository {
   constructor(private readonly database: DatabaseClient) {}

@@ -1,4 +1,4 @@
-import { BARS_PER_YEAR, DEFAULT_TAKER_FEE_RATE } from '../../../shared/constants.js';
+import { BARS_PER_YEAR, DEFAULT_TAKER_FEE_RATE, HOUR_MS } from '../../../shared/constants.js';
 import type {
   BacktestConfig,
   BacktestResult,
@@ -130,9 +130,11 @@ export function runBacktest(input: {
     if (open && index >= open.entryIndex) {
       const currentLeader = leaderBars.get(timestamp)!.close;
       const currentFollower = followerBars.get(timestamp)!.close;
-      const leaderRate = leaderFunding.get(timestamp) ?? 0;
-      const followerRate = followerFunding.get(timestamp) ?? 0;
-      open.funding += -(open.leaderNotional * open.leaderDirection * leaderRate + open.followerNotional * open.followerDirection * followerRate);
+      if (timestamp % HOUR_MS === 0) {
+        const leaderRate = leaderFunding.get(timestamp) ?? 0;
+        const followerRate = followerFunding.get(timestamp) ?? 0;
+        open.funding += -(open.leaderNotional * open.leaderDirection * leaderRate + open.followerNotional * open.followerDirection * followerRate);
+      }
       const grossReturn = pairGrossReturn({
         leaderNotional: open.leaderNotional,
         followerNotional: open.followerNotional,

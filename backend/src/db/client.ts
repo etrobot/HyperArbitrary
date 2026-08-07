@@ -14,8 +14,10 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
  * - 7 -> 8：历史每日动态配对回测（walk_forward_*）
  * - 8 -> 9：每日市场池来源降级与审计字段
  * - 9 -> 10：动态回测实时行情门槛与排除标识
+ * - 10 -> 11：15m candle 查询索引
+ * - 11 -> 12：每日 selection 行情门槛计数
  */
-const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+const ADDITIVE_UPGRADES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
 export class DatabaseClient {
   readonly db: DatabaseSync;
@@ -61,6 +63,8 @@ export class DatabaseClient {
     if (current < 8) this.migrateTo8();
     if (current < 9) this.migrateTo9();
     if (current < 10) this.migrateTo10();
+    if (current < 11) this.migrateTo11();
+    if (current < 12) this.migrateTo12();
 
     let version = current;
     while (version < SCHEMA_VERSION && ADDITIVE_UPGRADES.has(version)) version += 1;
@@ -177,6 +181,25 @@ export class DatabaseClient {
     );
     if (!columns.has('readiness_json')) this.db.exec('ALTER TABLE walk_forward_backtest_runs ADD COLUMN readiness_json TEXT');
     if (!columns.has('excluded_json')) this.db.exec("ALTER TABLE walk_forward_backtest_runs ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  /** v10 -> v11：所有 candle 查询显式按 interval 隔离，补复合索引。 */
+  private migrateTo11(): void {
+    this.db.exec('CREATE INDEX IF NOT EXISTS candles_interval_symbol_time_idx ON candles(interval, symbol, timestamp)');
+  }
+
+  /** v11 -> v12：selection 恢复时保留 requested/ready/excluded 审计计数。 */
+  private migrateTo12(): void {
+    const columns = new Set(
+      (this.db.prepare('PRAGMA table_info(daily_pair_rankings)').all() as Array<{ name: string }>)
+        .map((column) => column.name),
+    );
+    const add = (name: string): void => {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE daily_pair_rankings ADD COLUMN ${name} INTEGER`);
+    };
+    add('requested_symbol_count');
+    add('ready_symbol_count');
+    add('excluded_symbol_count');
   }
 
   /** 写事务统一用 BEGIN IMMEDIATE，避免 WAL 下多写者升级锁时死锁 */

@@ -29,10 +29,10 @@ export function AccountSummary({ account, metrics, equity }: Props) {
       <div className="flex flex-col gap-0.5 p-2 bg-surface-card"><small className="text-muted-soft font-medium text-[11px] font-mono tracking-wider">WIN RATE</small><strong className="text-ink font-semibold text-xs font-mono">{metrics.winRate === null ? '—' : percent(metrics.winRate * 100, 0)}</strong></div>
     </section>
     <div className="chart-panel">
-      <div className="chart-title"><div><span className="eyebrow">EQUITY CURVE</span><h3 className="mt-0.5 text-ink font-semibold text-sm">模拟账户权益</h3></div><span className="text-muted text-[11px] font-mono">{chartData.length ? `${time(chartData[0]?.barTimestamp)} — ${time(chartData.at(-1)?.barTimestamp)}` : 'waiting for the first hourly snapshot'}</span></div>
+      <div className="chart-title"><div><span className="eyebrow">EQUITY CURVE</span><h3 className="mt-0.5 text-ink font-semibold text-sm">模拟账户权益</h3></div><span className="text-muted text-[11px] font-mono">{chartData.length ? `${time(chartData[0]?.barTimestamp)} — ${time(chartData.at(-1)?.barTimestamp)}` : 'waiting for the first 15m snapshot'}</span></div>
       {chartData.length > 1
         ? <ResponsiveContainer width="100%" height={230}><AreaChart data={chartData} margin={{ top: 12, right: 18, left: 0, bottom: 0 }}><defs><linearGradient id="paperEquityFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#44e3ae" stopOpacity={.28} /><stop offset="100%" stopColor="#44e3ae" stopOpacity={0} /></linearGradient></defs><CartesianGrid stroke="#1b2b26" vertical={false} /><XAxis dataKey="label" tick={{ fill: '#6d7c76', fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={28} /><YAxis tick={{ fill: '#6d7c76', fontSize: 10 }} axisLine={false} tickLine={false} domain={['auto', 'auto']} tickFormatter={(v) => `$${(v / 1000).toFixed(1)}k`} /><Tooltip content={<EquityTooltip />} /><Area type="monotone" dataKey="equity" stroke="#44e3ae" strokeWidth={2} fill="url(#paperEquityFill)" /></AreaChart></ResponsiveContainer>
-        : <div className="chart-empty">每小时评估会写入一个权益点，至少两个点才能绘制曲线。</div>}
+        : <div className="chart-empty">每 15 分钟评估会写入一个权益点，至少两个点才能绘制曲线。</div>}
     </div>
   </>;
 }

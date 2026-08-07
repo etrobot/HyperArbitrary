@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
-import { HOUR, lagPair, makeBars, syntheticPair } from './helpers.js';
+import { BAR, lagPair, makeBars, syntheticPair } from './helpers.js';
 import { DatabaseClient } from '../backend/src/db/client.js';
 import { MarketHistoryRepository, type HistoryIngestService } from '../backend/src/services/klineIngest.js';
 import { ResearchRunTaskRepository, BacktestRunTaskRepository } from '../backend/src/repositories/runs.js';
@@ -54,13 +54,13 @@ test('正式研究和回测不提供旧同步入口', async () => {
 
 test('研究任务 API 返回 202，完成后同一 cutoff 命中缓存且 backfill false 不采集', async () => {
   await withServer(async (base, history, backfillCalls) => {
-    const leader = Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.61) * 0.01);
+    const leader = Array.from({ length: 300 }, (_, i) => Math.sin(i * 0.61) * 0.01);
     const follower = lagPair(leader, 2);
     const startTime = 0;
-    const endTime = 100 * HOUR;
+    const endTime = 300 * BAR;
     history.saveCandles([...makeBars('A', leader), ...makeBars('B', follower)]);
-    const config = { lookbackBars: 80, maxLagBars: 2, minOverlapBars: 20, trainRatio: .6, fdrQ: 1, permutations: 0, maxPairs: 2, minLagEdge: 0 };
-    const options = { folds: 1, trend: false, validationRatio: .2, rollStepBars: 24 };
+    const config = { lookbackBars: 260, maxLagBars: 2, minOverlapBars: 80, trainRatio: .6, fdrQ: 1, permutations: 0, maxPairs: 2, minLagEdge: 0 };
+    const options = { folds: 1, trend: false, validationRatio: .2, rollStepBars: 48 };
     const response = await fetch(`${base}/api/research/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -109,11 +109,11 @@ test('回测任务 API 返回 202，完成后命中缓存且 cutoff 变化隔离
   const address = server.address() as AddressInfo;
   const base = `http://127.0.0.1:${address.port}`;
   try {
-    const leader = Array.from({ length: 80 }, (_, i) => Math.sin(i * 0.61) * 0.01);
+    const leader = Array.from({ length: 240 }, (_, i) => Math.sin(i * 0.61) * 0.01);
     const follower = lagPair(leader, 2);
     history.saveCandles([...makeBars('A', leader), ...makeBars('B', follower)]);
     const pair = syntheticPair('A', 'B', leader, follower, 2);
-    const body = { pairs: [pair], startTime: 0, endTime: 80 * HOUR, backfill: false, config: { signalZ: 100, trendFilter: 'off' } };
+    const body = { pairs: [pair], startTime: 0, endTime: 240 * BAR, backfill: false, config: { signalZ: 100, trendFilter: 'off' } };
 
     const firstResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal(firstResponse.status, 202);
@@ -133,7 +133,7 @@ test('回测任务 API 返回 202，完成后命中缓存且 cutoff 变化隔离
     assert.equal(cached.id, first.id);
     assert.equal(cached.cacheHit, true);
 
-    const isolatedResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, endTime: 79 * HOUR }) });
+    const isolatedResponse = await fetch(`${base}/api/backtest/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, endTime: 239 * BAR }) });
     assert.equal(isolatedResponse.status, 202);
     const isolated = await isolatedResponse.json() as { id: string };
     assert.notEqual(isolated.id, first.id);
@@ -158,7 +158,7 @@ test('回测在 Worker 启动前拒绝 bar 数不足的行情', async () => {
     const response = await fetch(`${base}/api/backtest/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ pairs: [pair], startTime: 0, endTime: 10 * HOUR, backfill: false }),
+      body: JSON.stringify({ pairs: [pair], startTime: 0, endTime: 10 * BAR, backfill: false }),
     });
     assert.equal(response.status, 422);
     const body = await response.json() as { readiness?: { ready?: boolean; symbols?: Array<{ enoughBars?: boolean }> } };

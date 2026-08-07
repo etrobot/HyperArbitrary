@@ -58,6 +58,9 @@ interface RankingRow {
   market_universe_id: string;
   research_run_id: string | null;
   status: string;
+  requested_symbol_count: number | null;
+  ready_symbol_count: number | null;
+  excluded_symbol_count: number | null;
   rank: number;
   pair_key: string;
   pair_id: string;
@@ -202,21 +205,24 @@ export class WalkForwardRepository {
     const insert = db.prepare(`
       INSERT INTO daily_pair_rankings
         (run_id, decision_time, effective_from, effective_until, selection_id,
-         market_universe_id, research_run_id, status, rank, pair_key, pair_id,
+         market_universe_id, research_run_id, status, requested_symbol_count,
+         ready_symbol_count, excluded_symbol_count, rank, pair_key, pair_id,
          pair_json, data_cutoff, dataset_version, warnings_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     if (selection.pairs.length === 0) {
       insert.run(runId, selection.decisionTime, selection.effectiveFrom, selection.effectiveUntil,
         `${runId}:${selection.decisionTime}`, selection.marketUniverseId, selection.researchRunId,
-        selection.status, 0, '', '', 'null', selection.dataCutoff ?? null,
+        selection.status, selection.requestedSymbolCount ?? null, selection.readySymbolCount ?? null,
+        selection.excludedSymbolCount ?? null, 0, '', '', 'null', selection.dataCutoff ?? null,
         selection.datasetVersion ?? null, JSON.stringify(selection.warnings));
       return;
     }
     for (const item of selection.pairs) {
       insert.run(runId, selection.decisionTime, item.effectiveFrom, item.effectiveUntil,
         item.selectionId, item.marketUniverseId, item.researchRunId, selection.status,
-        item.rank, item.pairKey, item.pairId, JSON.stringify(item.pair),
+        selection.requestedSymbolCount ?? null, selection.readySymbolCount ?? null,
+        selection.excludedSymbolCount ?? null, item.rank, item.pairKey, item.pairId, JSON.stringify(item.pair),
         selection.dataCutoff ?? null, selection.datasetVersion ?? null, JSON.stringify(selection.warnings));
     }
   }
@@ -260,6 +266,9 @@ export class WalkForwardRepository {
           status: row.status as DailyPairSelectionSnapshot['status'],
           pairs: [],
           warnings: parse<string[]>(row.warnings_json, []),
+          requestedSymbolCount: row.requested_symbol_count ?? undefined,
+          readySymbolCount: row.ready_symbol_count ?? undefined,
+          excludedSymbolCount: row.excluded_symbol_count ?? undefined,
           dataCutoff: row.data_cutoff,
           datasetVersion: row.dataset_version,
         };

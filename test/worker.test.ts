@@ -7,13 +7,13 @@ import { OptimizationRunRepository } from '../backend/src/repositories/optimizat
 import { OptimizationManager } from '../backend/src/services/optimizationManager.js';
 import { DEFAULT_PORTFOLIO_CONFIG } from '../backend/src/backtest/portfolioEngine.js';
 import { DEFAULT_SEARCH_AXES } from '../backend/src/optimization/searchSpace.js';
-import { HOUR, lagPair, makeFunding, syntheticPair } from './helpers.js';
+import { BAR, lagPair, makeFunding, syntheticPair } from './helpers.js';
 
 test('研究任务通过 Worker 执行并返回可序列化结果', async () => {
-  const returns = Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.7) * 0.01);
+  const returns = Array.from({ length: 300 }, (_, i) => Math.sin(i * 0.7) * 0.01);
   const result = await runInWorker('researchWorker', {
     series: [{ symbol: 'BTC', bars: makeBars('BTC', returns) }, { symbol: 'ETH', bars: makeBars('ETH', returns) }],
-    config: { lookbackBars: 80, maxLagBars: 2, minOverlapBars: 20, trainRatio: .6, fdrQ: 1, permutations: 0, maxPairs: 2, minLagEdge: 0 },
+    config: { lookbackBars: 260, maxLagBars: 2, minOverlapBars: 80, trainRatio: .6, fdrQ: 1, permutations: 0, maxPairs: 2, minLagEdge: 0 },
     options: { folds: 1, trend: false, validationRatio: .2 },
   }) as { rolling: boolean };
   assert.equal(result.rolling, true);
@@ -33,7 +33,7 @@ function optimizationJob(cacheKey: string) {
     options: { targetMaxTrials: 20, coordinateMaxIter: 1, multiStartSeeds: 1, sensitivityNeighborSteps: 2 },
     cacheKey,
     datasetVersion: 'dataset-worker-test',
-    dataCutoff: 90 * HOUR,
+    dataCutoff: 90 * BAR,
     strategyVersion: 'strategy-worker-test',
   };
 }

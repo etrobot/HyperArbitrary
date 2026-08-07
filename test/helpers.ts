@@ -1,6 +1,8 @@
 import type { CandleBar, FundingBar, PairResearchResult } from '../shared/types.js';
+import { BAR_MS, HOUR_MS } from '../shared/constants.js';
 
-export const HOUR = 3_600_000;
+export const BAR = BAR_MS;
+export const HOUR = HOUR_MS;
 
 export function makeBars(symbol: string, returns: number[], startMillis = 0): CandleBar[] {
   let price = 100;
@@ -9,8 +11,8 @@ export function makeBars(symbol: string, returns: number[], startMillis = 0): Ca
     price *= Math.exp(change || 0);
     return {
       symbol,
-      timestamp: startMillis + index * HOUR,
-      closeTimestamp: startMillis + (index + 1) * HOUR - 1,
+      timestamp: startMillis + index * BAR,
+      closeTimestamp: startMillis + (index + 1) * BAR - 1,
       open,
       high: Math.max(open, price),
       low: Math.min(open, price),
@@ -58,6 +60,6 @@ export function syntheticPair(
     score: 70,
     returnBasis: 'raw',
     startTimestamp: 0,
-    endTimestamp: leaderReturns.length * HOUR,
+    endTimestamp: leaderReturns.length * BAR,
   };
 }

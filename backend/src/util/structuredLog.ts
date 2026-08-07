@@ -21,7 +21,7 @@ export function structuredLog(event: StructuredLog): void {
     symbolCount: null,
     barCount: null,
     pairCount: null,
-    orderedPairCount: null,
+    pairCombinationCount: null,
     pairAxisBuiltCount: null,
     pairAxisRejectedByOverlap: null,
     pairAxisSampleMin: null,

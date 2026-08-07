@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inspectCandleReadiness } from '../backend/src/services/dataCoverage.js';
-import { HOUR, makeBars } from './helpers.js';
+import { BAR, makeBars } from './helpers.js';
 
 test('candle readiness 同时检查已收盘 bar 数量和最新 bar 新鲜度', () => {
   const bars = makeBars('A', Array.from({ length: 10 }, () => 0));
@@ -9,13 +9,13 @@ test('candle readiness 同时检查已收盘 bar 数量和最新 bar 新鲜度',
     bars,
     symbols: ['A', 'B'],
     requiredBars: 8,
-    endTime: 10 * HOUR,
+    endTime: 10 * BAR,
   });
   assert.equal(report.ready, false);
   assert.deepEqual(report.symbols[0], {
     symbol: 'A',
     barCount: 10,
-    latestTimestamp: 9 * HOUR,
+    latestTimestamp: 9 * BAR,
     enoughBars: true,
     fresh: true,
     missingBars: 0,
@@ -31,7 +31,7 @@ test('candle readiness 不把未收盘或窗口外 bar 计入门槛', () => {
     bars,
     symbols: ['A'],
     requiredBars: 5,
-    endTime: 4 * HOUR,
+    endTime: 4 * BAR,
   });
   assert.equal(report.symbols[0]?.barCount, 4);
   assert.equal(report.ready, false);

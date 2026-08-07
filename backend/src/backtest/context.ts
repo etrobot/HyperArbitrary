@@ -4,9 +4,16 @@ import type { BacktestSeries } from './portfolioEngine.js';
 import { computeTrendAdjustment, buildTrendProfile } from '../features/trend.js';
 import { pairBeta } from './signals/leadLag.js';
 import { structuredLog } from '../util/structuredLog.js';
-import { HOUR_MS } from '../../../shared/constants.js';
+import {
+  BAR_MS,
+  BARS_PER_HOUR,
+  SIGNAL_MIN_VOLATILITY_SAMPLES,
+  SIGNAL_VOLATILITY_LOOKBACK_BARS,
+  TREND_BASELINE_BARS,
+  TREND_MIN_SAMPLES,
+} from '../../../shared/constants.js';
 
-export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-polars-v2';
+export const BACKTEST_FEATURE_ENGINE_VERSION = 'backtest-context-polars-v3-15m';
 
 export interface BacktestContext {
   readonly symbols: string[];
@@ -158,10 +165,11 @@ export function trendProfileFromContext(context: BacktestContext, symbol: string
     for (let index = 0; index < context.timestamps.length; index += 1) {
       const snapshotTimestamp = context.timestamps[index]!;
       const end = upperBound(series.bars, snapshotTimestamp);
-      if (end < 24) continue;
-      const bars = series.bars.slice(Math.max(0, end - 720), end);
+      if (end < TREND_MIN_SAMPLES) continue;
+      const bars = series.bars.slice(Math.max(0, end - TREND_BASELINE_BARS), end);
       const fundingEnd = upperBound(fundingRows, snapshotTimestamp);
-      const funding = fundingRows.slice(Math.max(0, fundingEnd - 720), fundingEnd);
+      const fundingLookbackHours = Math.ceil(TREND_BASELINE_BARS / BARS_PER_HOUR);
+      const funding = fundingRows.slice(Math.max(0, fundingEnd - fundingLookbackHours), fundingEnd);
       profiles[index] = buildTrendProfile({ symbol, timestamp: snapshotTimestamp, bars, funding });
     }
   }
@@ -203,16 +211,16 @@ export function getBacktestPairFeatures(context: BacktestContext, pair: PairRese
   const signalVolatility = new Float64Array(leaderReturns.length);
   let segmentStart = 0;
   for (let i = 0; i < leaderReturns.length; i += 1) {
-    // `returnGlobal` is built in hourly segments. A discontinuity is encoded
+    // `returnGlobal` is built in 15m segments. A discontinuity is encoded
     // by a non-consecutive global index; restart the volatility window there.
     if (i > 0) {
       const previousTimestamp = context.timestamps[returnGlobal[i - 1]!]!;
       const timestamp = context.timestamps[returnGlobal[i]!]!;
-      if (timestamp - previousTimestamp !== HOUR_MS) segmentStart = i;
+      if (timestamp - previousTimestamp !== BAR_MS) segmentStart = i;
     }
-    const start = Math.max(segmentStart, i - 48);
+    const start = Math.max(segmentStart, i - SIGNAL_VOLATILITY_LOOKBACK_BARS);
     const count = i - start;
-    if (count < 12) continue;
+    if (count < SIGNAL_MIN_VOLATILITY_SAMPLES) continue;
     let sum = 0; let sumSquares = 0;
     for (let j = start; j < i; j += 1) {
       const item = leaderReturns[j]!;

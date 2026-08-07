@@ -1,8 +1,7 @@
 /**
- * 模拟交易的小时调度器。
+ * 模拟交易的 15m bar 调度器。
  *
- * 对齐整点触发：模拟交易的信号只读已收盘的 1h bar，funding 也按小时结算，
- * 在整点后不久执行可以让 bar 时间戳与 K 线口径一致。
+ * 对齐每个 15m 边界触发：信号只读已收盘 bar；funding 仍按小时结算。
  *
  * 没有 paper 账户时 `evaluate()` 直接返回 `no_account`，因此默认开启调度器
  * 不会让 `npm run dev` 凭空产生交易；账户必须显式创建。
@@ -11,8 +10,8 @@ import { PAPER_EVALUATION_INTERVAL_MS } from '../../../shared/constants.js';
 import type { PaperEvaluationResult } from '../../../shared/types.js';
 import type { PaperTradingService } from './paperTrading.js';
 
-/** 整点后延迟一小段时间再评估，给行情与回补留出落库窗口。 */
-const HOUR_OFFSET_MS = 20_000;
+/** bar 边界后延迟一小段时间再评估，给行情与回补留出落库窗口。 */
+const BAR_OFFSET_MS = 20_000;
 
 export interface SchedulerOptions {
   intervalMs?: number;
@@ -48,12 +47,12 @@ export class PaperTradingScheduler {
 
     const interval = this.intervalMs;
     const delay = interval >= PAPER_EVALUATION_INTERVAL_MS
-      ? Math.max(0, interval - (Date.now() % interval)) + HOUR_OFFSET_MS
+      ? Math.max(0, interval - (Date.now() % interval)) + BAR_OFFSET_MS
       : interval;
 
     if (this.options.runOnStart !== false) void this.tick();
 
-    // 先等到下一个整点，再进入固定周期，避免整点漂移。
+    // 先等到下一个 bar 边界，再进入固定周期，避免时间轴漂移。
     this.startTimer = setTimeout(() => {
       this.startTimer = null;
       if (!this.started) return;
@@ -79,7 +78,7 @@ export class PaperTradingScheduler {
       this.options.onResult?.(result);
       return result;
     } catch (error) {
-      // 单次评估失败不能让调度器或进程退出，下个小时会重试。
+      // 单次评估失败不能让调度器或进程退出，下根 bar 会重试。
       if (this.options.onError) this.options.onError(error);
       else console.error('[paper] 评估失败：', error);
       return null;

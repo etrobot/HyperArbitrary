@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 12;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -73,7 +73,7 @@ export const SCHEMA_SQL = `
     symbol TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     close_timestamp INTEGER NOT NULL,
-    interval TEXT NOT NULL DEFAULT '1h',
+    interval TEXT NOT NULL DEFAULT '15m',
     open REAL NOT NULL,
     high REAL NOT NULL,
     low REAL NOT NULL,
@@ -93,6 +93,7 @@ export const SCHEMA_SQL = `
   );
 
   CREATE INDEX IF NOT EXISTS candles_symbol_time_idx ON candles(symbol, timestamp);
+  CREATE INDEX IF NOT EXISTS candles_interval_symbol_time_idx ON candles(interval, symbol, timestamp);
   CREATE INDEX IF NOT EXISTS funding_symbol_time_idx ON funding_rates(symbol, timestamp);
 
   CREATE TABLE IF NOT EXISTS research_runs (
@@ -176,8 +177,8 @@ export const SCHEMA_SQL = `
     UNIQUE (account_id, pair_key)
   );
 
-  -- (account_id, bar_timestamp, pair_key) 唯一：小时任务的幂等由约束保证，
-  -- 而不是应用层判断（DATA_MODEL.md 第 2 节）。
+  -- (account_id, bar_timestamp, pair_key) 唯一：15m 评估任务的幂等由约束保证，
+  -- 而不是应用层判断。
   CREATE TABLE IF NOT EXISTS paper_orders (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES paper_accounts(id) ON DELETE CASCADE,
@@ -383,6 +384,9 @@ export const SCHEMA_SQL = `
     market_universe_id TEXT NOT NULL,
     research_run_id TEXT,
     status TEXT NOT NULL,
+    requested_symbol_count INTEGER,
+    ready_symbol_count INTEGER,
+    excluded_symbol_count INTEGER,
     rank INTEGER NOT NULL,
     pair_key TEXT NOT NULL,
     pair_id TEXT NOT NULL,

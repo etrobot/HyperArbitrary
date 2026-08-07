@@ -16,11 +16,13 @@ import {
   PaperTradingService,
   type PaperResearchProvider,
 } from '../backend/src/services/paperTrading.js';
+import { BAR_MS, HOUR_MS, SIGNAL_MIN_VOLATILITY_SAMPLES } from '../shared/constants.js';
 
-const HOUR = 60 * 60 * 1000;
+const BAR = BAR_MS;
+const HOUR = HOUR_MS;
 const BARS = 60;
 
-/** 对齐整点，模拟交易的 bar 时间戳与 1h K 线口径一致。 */
+/** 整点也是合法的 15m 边界，并便于验证按整小时结算的 funding。 */
 function alignedNow(): number {
   return Math.floor(Date.now() / HOUR) * HOUR;
 }
@@ -109,7 +111,7 @@ function pairResult(leader: string, follower: string, relationSign: 1 | -1 = 1):
 }
 
 /**
- * 写入 `bars` 根已收盘 K 线，最后一根正好是 `barTimestamp - HOUR`。
+ * 写入 `bars` 根已收盘 15m K 线，最后一根正好是 `barTimestamp - BAR`。
  * 历史部分做 ±0.1% 的锯齿以产生非零波动率，`shockPct` 施加在最后一根上。
  */
 function seedCandles(
@@ -137,12 +139,12 @@ function seedCandles(
   if (shockPct !== 0) closes[bars - 1] = closes[bars - 2]! * (1 + shockPct);
 
   history.saveCandles(closes.map((close, index) => {
-    const timestamp = barTimestamp - (bars - index) * HOUR;
+    const timestamp = barTimestamp - (bars - index) * BAR;
     const open = index === 0 ? close : closes[index - 1]!;
     return {
       symbol,
       timestamp,
-      closeTimestamp: timestamp + HOUR - 1,
+      closeTimestamp: timestamp + BAR - 1,
       open,
       high: Math.max(open, close),
       low: Math.min(open, close),
@@ -212,7 +214,7 @@ test('冲击触发后按 beta 中性开出双腿仓位，两腿手续费与滑�
     const context = buildBacktestContext({
       series: ['BTC', 'ETH'].map((symbol) => ({
         symbol,
-        bars: harness.history.candles([symbol], barTimestamp - 100 * HOUR, barTimestamp),
+        bars: harness.history.candles([symbol], barTimestamp - 100 * BAR, barTimestamp),
       })),
       dataCutoff: barTimestamp,
     });
@@ -242,14 +244,14 @@ test('trendFilter 统一应用于 Paper 建仓：趋势明确时放行、未知�
     }
     const opened = await allowed.service.evaluate({ now: barTimestamp });
     const allowedContext = buildBacktestContext({
-      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: allowed.history.candles([symbol], barTimestamp - 800 * HOUR, barTimestamp) })),
+      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: allowed.history.candles([symbol], barTimestamp - 800 * BAR, barTimestamp) })),
       dataCutoff: barTimestamp,
     });
     const allowedProfile = trendProfileFromContext(allowedContext, 'ETH', allowedContext.timestamps.length - 1);
     assert.equal(opened.opened.length, 1, JSON.stringify({ skipped: opened.skipped, profile: allowedProfile }));
     const skipped = await rejected.service.evaluate({ now: barTimestamp });
     const rejectedContext = buildBacktestContext({
-      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: rejected.history.candles([symbol], barTimestamp - 800 * HOUR, barTimestamp) })),
+      series: ['BTC', 'ETH'].map((symbol) => ({ symbol, bars: rejected.history.candles([symbol], barTimestamp - 800 * BAR, barTimestamp) })),
       dataCutoff: barTimestamp,
     });
     const rejectedProfile = trendProfileFromContext(rejectedContext, 'ETH', rejectedContext.timestamps.length - 1);
@@ -273,7 +275,7 @@ test('同一 bar 重复执行不产生第二笔订单（幂等）', async () => 
     const accountId = harness.service.account()!.id;
     const ordersAfterFirst = harness.repository.orders(accountId).length;
 
-    const second = await harness.service.evaluate({ now: barTimestamp + 30 * 60 * 1000 });
+    const second = await harness.service.evaluate({ now: barTimestamp + BAR / 2 });
     assert.equal(second.status, 'duplicate');
     assert.equal(second.opened.length, 0);
     assert.equal(harness.repository.orders(accountId).length, ordersAfterFirst);
@@ -346,6 +348,45 @@ test('funding 按小时逐笔结算，缺数据的小时不推进水位也不回
   }
 });
 
+test('四根 15m bar 内 funding 只在 UTC 整点结算一次', async () => {
+  const barTimestamp = alignedNow();
+  const harness = setup();
+  try {
+    seedCandles(harness.history, 'BTC', 100, barTimestamp, { shockPct: 0.03 });
+    seedCandles(harness.history, 'ETH', 50, barTimestamp, { shockPct: 0.03 });
+    await harness.service.evaluate({ now: barTimestamp });
+    const accountId = harness.service.account()!.id;
+    const opened = harness.repository.openPositions(accountId)[0]!;
+    harness.history.saveFunding([
+      { symbol: 'BTC', timestamp: barTimestamp + HOUR, fundingRate: 0.0001 },
+      { symbol: 'ETH', timestamp: barTimestamp + HOUR, fundingRate: 0.0002 },
+    ]);
+
+    for (let bar = 1; bar < 4; bar += 1) {
+      seedCandles(harness.history, 'BTC', 100, barTimestamp + bar * BAR);
+      seedCandles(harness.history, 'ETH', 50, barTimestamp + bar * BAR);
+      const interim = await harness.service.evaluate({ now: barTimestamp + bar * BAR });
+      assert.equal(interim.fundingSettled, 0);
+      assert.equal(harness.repository.openPositions(accountId)[0]?.fundingSettledThrough, barTimestamp);
+    }
+
+    seedCandles(harness.history, 'BTC', 100, barTimestamp + HOUR);
+    seedCandles(harness.history, 'ETH', 50, barTimestamp + HOUR);
+    const hourly = await harness.service.evaluate({ now: barTimestamp + HOUR });
+    const expected = -(opened.leaderLeg.notional * opened.leaderLeg.direction * 0.0001)
+      - opened.followerLeg.notional * opened.followerLeg.direction * 0.0002;
+    assert.ok(Math.abs(hourly.fundingSettled - expected) < 1e-9);
+
+    seedCandles(harness.history, 'BTC', 100, barTimestamp + HOUR + BAR);
+    seedCandles(harness.history, 'ETH', 50, barTimestamp + HOUR + BAR);
+    const nextBar = await harness.service.evaluate({ now: barTimestamp + HOUR + BAR });
+    assert.equal(nextBar.fundingSettled, 0);
+    assert.ok(Math.abs((harness.repository.openPositions(accountId)[0]?.fundingAccrued ?? 0) - expected) < 1e-9);
+  } finally {
+    harness.database.close();
+  }
+});
+
 test('有利价差达到止盈阈值时平仓并结算现金', async () => {
   const barTimestamp = alignedNow();
   const harness = setup();
@@ -357,10 +398,10 @@ test('有利价差达到止盈阈值时平仓并结算现金', async () => {
     // 做多 ETH、做空 BTC：ETH 上涨 5% 且 BTC 下跌 5% 时价差大幅盈利。
     harness.market.prices.set('ETH', 52.5);
     harness.market.prices.set('BTC', 95);
-    seedCandles(harness.history, 'BTC', 95, barTimestamp + HOUR);
-    seedCandles(harness.history, 'ETH', 52.5, barTimestamp + HOUR);
+    seedCandles(harness.history, 'BTC', 95, barTimestamp + BAR);
+    seedCandles(harness.history, 'ETH', 52.5, barTimestamp + BAR);
 
-    const result = await harness.service.evaluate({ now: barTimestamp + HOUR });
+    const result = await harness.service.evaluate({ now: barTimestamp + BAR });
     assert.equal(result.closed.length, 1);
     const trade = result.closed[0]!;
     assert.equal(trade.exitReason, 'take_profit');
@@ -388,10 +429,10 @@ test('不利价差触发止损平仓', async () => {
 
     harness.market.prices.set('ETH', 47.5);
     harness.market.prices.set('BTC', 105);
-    seedCandles(harness.history, 'BTC', 105, barTimestamp + HOUR);
-    seedCandles(harness.history, 'ETH', 47.5, barTimestamp + HOUR);
+    seedCandles(harness.history, 'BTC', 105, barTimestamp + BAR);
+    seedCandles(harness.history, 'ETH', 47.5, barTimestamp + BAR);
 
-    const result = await harness.service.evaluate({ now: barTimestamp + HOUR });
+    const result = await harness.service.evaluate({ now: barTimestamp + BAR });
     assert.equal(result.closed.length, 1);
     assert.equal(result.closed[0]!.exitReason, 'stop_loss');
     assert.ok(result.closed[0]!.pnl < 0);
@@ -400,7 +441,7 @@ test('不利价差触发止损平仓', async () => {
   }
 });
 
-test('超时窗口按 clamp(2 * lag, 4, 24) 平仓', async () => {
+test('超时窗口按实际 4–24 小时换算成 15m bars 平仓', async () => {
   const barTimestamp = alignedNow();
   const harness = setup();
   try {
@@ -409,15 +450,15 @@ test('超时窗口按 clamp(2 * lag, 4, 24) 平仓', async () => {
     await harness.service.evaluate({ now: barTimestamp });
 
     const maxHold = resolveMaxHoldBars(1, null);
-    assert.equal(maxHold, 4);
+    assert.equal(maxHold, 16);
 
     let closed = 0;
-    for (let hour = 1; hour <= maxHold; hour += 1) {
-      seedCandles(harness.history, 'BTC', 100, barTimestamp + hour * HOUR);
-      seedCandles(harness.history, 'ETH', 50, barTimestamp + hour * HOUR);
-      const result = await harness.service.evaluate({ now: barTimestamp + hour * HOUR });
+    for (let bar = 1; bar <= maxHold; bar += 1) {
+      seedCandles(harness.history, 'BTC', 100, barTimestamp + bar * BAR);
+      seedCandles(harness.history, 'ETH', 50, barTimestamp + bar * BAR);
+      const result = await harness.service.evaluate({ now: barTimestamp + bar * BAR });
       closed += result.closed.length;
-      if (hour < maxHold) assert.equal(result.closed.length, 0, `第 ${hour} 小时不应平仓`);
+      if (bar < maxHold) assert.equal(result.closed.length, 0, `第 ${bar} 根 15m bar 不应平仓`);
     }
     assert.equal(closed, 1);
     assert.equal(harness.repository.trades(harness.service.account()!.id)
@@ -437,9 +478,9 @@ test('权益跌破维持保证金时全部强平，且强平后不再开仓', as
     const opened = await harness.service.evaluate({ now: barTimestamp });
     assert.equal(opened.opened.length, 1);
 
-    seedCandles(harness.history, 'BTC', 100, barTimestamp + HOUR, { shockPct: 0.03 });
-    seedCandles(harness.history, 'ETH', 50, barTimestamp + HOUR, { shockPct: 0.03 });
-    const result = await harness.service.evaluate({ now: barTimestamp + HOUR });
+    seedCandles(harness.history, 'BTC', 100, barTimestamp + BAR, { shockPct: 0.03 });
+    seedCandles(harness.history, 'ETH', 50, barTimestamp + BAR, { shockPct: 0.03 });
+    const result = await harness.service.evaluate({ now: barTimestamp + BAR });
 
     assert.equal(result.liquidated, true);
     assert.equal(result.closed.length, 1);
@@ -447,9 +488,9 @@ test('权益跌破维持保证金时全部强平，且强平后不再开仓', as
     assert.equal(harness.service.account()!.status, 'liquidated');
 
     // 强平后即使有信号也只记录跳过原因，不再开仓。
-    seedCandles(harness.history, 'BTC', 100, barTimestamp + 2 * HOUR, { shockPct: 0.03 });
-    seedCandles(harness.history, 'ETH', 50, barTimestamp + 2 * HOUR, { shockPct: 0.03 });
-    const after = await harness.service.evaluate({ now: barTimestamp + 2 * HOUR });
+    seedCandles(harness.history, 'BTC', 100, barTimestamp + 2 * BAR, { shockPct: 0.03 });
+    seedCandles(harness.history, 'ETH', 50, barTimestamp + 2 * BAR, { shockPct: 0.03 });
+    const after = await harness.service.evaluate({ now: barTimestamp + 2 * BAR });
     assert.equal(after.opened.length, 0);
     assert.equal(after.skipped[0]?.reason, 'account_liquidated');
   } finally {
@@ -500,10 +541,10 @@ test('配对掉出研究池不触发强制平仓', async () => {
     harness.market.prices.delete('ETH');
     harness.market.prices.set('SOL', 200);
     harness.research.pairs = [];
-    seedCandles(harness.history, 'BTC', 100, barTimestamp + HOUR);
-    seedCandles(harness.history, 'ETH', 50, barTimestamp + HOUR);
+    seedCandles(harness.history, 'BTC', 100, barTimestamp + BAR);
+    seedCandles(harness.history, 'ETH', 50, barTimestamp + BAR);
 
-    const result = await harness.service.evaluate({ now: barTimestamp + HOUR });
+    const result = await harness.service.evaluate({ now: barTimestamp + BAR });
     assert.equal(result.closed.length, 0);
     assert.equal(result.liquidated, false);
     assert.equal(harness.repository.openPositions(accountId).length, 1);
@@ -522,7 +563,7 @@ test('信号只读已收盘 bar，正在形成的 bar 不产生开仓', async ()
     harness.history.saveCandles([{
       symbol: 'BTC',
       timestamp: barTimestamp,
-      closeTimestamp: barTimestamp + HOUR - 1,
+      closeTimestamp: barTimestamp + BAR - 1,
       open: 100,
       high: 130,
       low: 100,
@@ -609,7 +650,7 @@ test('手动平仓记为 manual 并释放保证金', async () => {
     seedCandles(harness.history, 'ETH', 50, barTimestamp, { shockPct: 0.03 });
     await harness.service.evaluate({ now: barTimestamp });
 
-    const trade = await harness.service.closePairPosition('BTC->ETH:1', { now: barTimestamp + HOUR });
+    const trade = await harness.service.closePairPosition('BTC->ETH:1', { now: barTimestamp + BAR });
     assert.ok(trade);
     assert.equal(trade!.exitReason, 'manual');
     assert.equal(harness.repository.openPositions(harness.service.account()!.id).length, 0);
@@ -661,7 +702,7 @@ test('冲击信号在样本不足或零波动时不触发', () => {
 });
 
 test('冲击信号按 z 门槛触发，且波动率只用判定点之前的样本', () => {
-  const returns: number[] = Array.from({ length: 40 }, (_, index) => (index % 2 === 0 ? 0.001 : -0.001));
+  const returns: number[] = Array.from({ length: SIGNAL_MIN_VOLATILITY_SAMPLES + 12 }, (_, index) => (index % 2 === 0 ? 0.001 : -0.001));
   returns.push(0.01);
   const signal = evaluateShockSignal({
     leaderReturns: returns,

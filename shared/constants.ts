@@ -2,44 +2,50 @@ export const APP_NAME = 'HyperArbitrary';
 export const APP_VERSION = '0.1.0';
 
 /** Result/cache namespaces. Bump strategy when statistical or trading semantics change. */
-export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v4-ranked-pairs';
-export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v6-ranked-selection';
+export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v6-15m-fft-unordered-adaptive-folds';
+export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v7-15m-ranked-selection';
 
 export const DEFAULT_PORT = 8000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 60_000;
 
 /** 排行榜最多展示多少个市场：上限而非目标，实际数量由流动性过滤决定 */
 export const DEFAULT_MARKET_LIMIT = 50;
-/** 旧执行池函数使用的最低 24h 名义成交额（USD）；Top 50 研究排行不使用此门槛。 */
-export const MIN_DAY_NTL_VLM = 10_000_000;
-/** 旧执行池函数使用的最大 impact 价差（bp）；Top 50 研究排行保留但不预过滤。 */
-export const MAX_SPREAD_BPS = 8;
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 /** Public bulk market-data archive; avoids the requester-pays S3 asset_ctxs path. */
 export const HYPERLIQUID_MARKET_ARCHIVE_URL = 'https://frequenthippo.ddns.net/wp-content/uploads/hyperliquid_download-data.7z';
-export const HYPERLIQUID_CANDLE_INTERVAL = '1h';
+export const HYPERLIQUID_CANDLE_INTERVAL = '15m';
 export const HYPERLIQUID_REQUEST_TIMEOUT_MS = 15_000;
 /** candleSnapshot 单次最多返回 5000 根 K 线，回补必须分页 */
 export const CANDLE_PAGE_LIMIT = 5000;
-/** Hyperliquid 按小时结算资金费，年化因子与 bar 口径一致 */
-export const BARS_PER_YEAR = 365 * 24;
+
+export const MINUTE_MS = 60 * 1000;
+export const HOUR_MS = 60 * MINUTE_MS;
+export const BAR_MINUTES = 15;
+export const BAR_MS = BAR_MINUTES * MINUTE_MS;
+export const BARS_PER_HOUR = HOUR_MS / BAR_MS;
+export const BARS_PER_DAY = 24 * BARS_PER_HOUR;
+/** 15m bar 年化因子；funding 仍按真实小时结算。 */
+export const BARS_PER_YEAR = 365 * BARS_PER_DAY;
 
 /** Hyperliquid 基础费率档：taker 0.045%、maker 0.015% */
 export const DEFAULT_TAKER_FEE_RATE = 0.00045;
 export const DEFAULT_MAKER_FEE_RATE = 0.00015;
 
-export const DEFAULT_LOOKBACK_BARS = 720;
-export const DEFAULT_MAX_LAG_BARS = 6;
-export const DEFAULT_MIN_OVERLAP_BARS = 240;
+export const DEFAULT_LOOKBACK_BARS = 720 * BARS_PER_HOUR;
+export const DEFAULT_MAX_LAG_BARS = 6 * BARS_PER_HOUR;
+export const DEFAULT_MIN_OVERLAP_BARS = 240 * BARS_PER_HOUR;
 export const DEFAULT_FDR_Q = 0.1;
 export const DEFAULT_PERMUTATIONS = 200;
 export const DEFAULT_TRAIN_RATIO = 0.6;
 
 /** 冲击信号的滚动波动率回看窗口，回测与模拟交易共用 */
-export const SIGNAL_VOLATILITY_LOOKBACK_BARS = 48;
+export const SIGNAL_VOLATILITY_LOOKBACK_BARS = 48 * BARS_PER_HOUR;
 /** 估计波动率所需的最少样本，不足时不产生信号 */
-export const SIGNAL_MIN_VOLATILITY_SAMPLES = 12;
+export const SIGNAL_MIN_VOLATILITY_SAMPLES = 12 * BARS_PER_HOUR;
+/** 自动持仓窗口保持原 4h..24h 的实际时长。 */
+export const MIN_AUTO_HOLD_BARS = 4 * BARS_PER_HOUR;
+export const MAX_AUTO_HOLD_BARS = 24 * BARS_PER_HOUR;
 
 // ---------------------------------------------------------------------------
 // 模拟交易
@@ -52,18 +58,16 @@ export const DEFAULT_MAINTENANCE_MARGIN_RATIO = 0.5;
 export const DEFAULT_MAX_SYMBOL_EXPOSURE_PCT = 0.3;
 /** 预期单次收益至少要达到往返成本的倍数，否则不进入可交易集合（STRATEGY.md 7.4） */
 export const COST_FLOOR_MULTIPLE = 3;
-/** 模拟交易按小时评估，与 1h bar 和逐小时 funding 结算口径一致 */
-export const PAPER_EVALUATION_INTERVAL_MS = 60 * 60 * 1000;
-/** 研究结果缓存时长：小时任务不重跑 Top 50 置换检验，过期才重新扫描 */
+/** 模拟交易随每根已收盘 15m bar 评估；funding 仍只在整点结算。 */
+export const PAPER_EVALUATION_INTERVAL_MS = BAR_MS;
+/** 研究结果缓存时长：15m 任务不重复重跑 Top 50 置换检验，过期才重新扫描 */
 export const DEFAULT_RESEARCH_TTL_MS = 24 * 60 * 60 * 1000;
 /** 模拟交易默认账户名 */
 export const DEFAULT_PAPER_ACCOUNT_NAME = 'HyperArbitrary Paper';
 
 // ---------------------------------------------------------------------------
-// 数据与研究窗口（1h bar，Hyperliquid 24/7）
+// 数据与研究窗口（15m bar，Hyperliquid 24/7）
 // ---------------------------------------------------------------------------
-
-export const HOUR_MS = 60 * 60 * 1000;
 
 /** 研究窗口：最近 180 天 */
 export const DEFAULT_RESEARCH_DAYS = 180;
@@ -73,8 +77,8 @@ export const DEFAULT_WARMUP_DAYS = 30;
 export const TOTAL_HISTORY_DAYS = DEFAULT_RESEARCH_DAYS + DEFAULT_WARMUP_DAYS;
 /** 脚本回补默认天数 */
 export const DEFAULT_BACKFILL_DAYS = TOTAL_HISTORY_DAYS;
-/** 数据截止时间与最新已收盘 bar 之间允许的漂移：最近 2 小时视为未收盘 */
-export const HISTORY_END_DRIFT_MS = 2 * HOUR_MS;
+/** 数据截止时间与最新已收盘 bar 之间允许的漂移：最近 2 根视为形成中/传输中。 */
+export const HISTORY_END_DRIFT_MS = 2 * BAR_MS;
 /** dataset version 生成算法标识，用于可复现校验 */
 export const DATASET_VERSION_ALGO = 'sha256-v1';
 
@@ -87,28 +91,28 @@ export const DEFAULT_ROLLING_VALIDATION_RATIO = 0.2;
 /** 滚动测试窗数量，首版 3 折前推 */
 export const DEFAULT_ROLLING_FOLDS = 3;
 /** 验证窗样本不足时，判定候选无效所需的最小 bar 数（含 lag+2 缓冲） */
-export const MIN_VALIDATION_BARS = 12;
-/** 滚动窗口前推步长（小时），默认 2 周 */
-export const DEFAULT_ROLL_STEP_HOURS = 14 * 24;
+export const MIN_VALIDATION_BARS = 12 * BARS_PER_HOUR;
+/** 滚动窗口前推步长（15m bar），默认 2 周 */
+export const DEFAULT_ROLL_STEP_BARS = 14 * BARS_PER_DAY;
 
 // ---------------------------------------------------------------------------
-// 趋势模块（1h 多尺度）
+// 趋势模块（15m 多尺度，时间跨度保持不变）
 // ---------------------------------------------------------------------------
 
-/** 短周期（小时）：24h / 72h 收益与波动 */
-export const TREND_SHORT_HOURS = [24, 72] as const;
-/** 中周期（hour）：7d / 14d 斜率与 R² */
-export const TREND_MEDIUM_HOURS = [7 * 24, 14 * 24] as const;
-/** 长周期（hour）：30d */
-export const TREND_LONG_HOURS = 30 * 24;
-/** 量能与波动基线回看小时 */
-export const TREND_BASELINE_HOURS = 30 * 24;
-/** 结构：中轴穿越与独立回调段统计窗口（hour） */
-export const TREND_STRUCTURE_HOURS = 14 * 24;
+/** 短周期：24h / 72h 收益与波动对应的 bar 数。 */
+export const TREND_SHORT_BARS = [24 * BARS_PER_HOUR, 72 * BARS_PER_HOUR] as const;
+/** 中周期：7d / 14d 斜率与 R² 对应的 bar 数。 */
+export const TREND_MEDIUM_BARS = [7 * BARS_PER_DAY, 14 * BARS_PER_DAY] as const;
+/** 长周期：30d。 */
+export const TREND_LONG_BARS = 30 * BARS_PER_DAY;
+/** 量能与波动基线回看 30d。 */
+export const TREND_BASELINE_BARS = 30 * BARS_PER_DAY;
+/** 结构：中轴穿越与独立回调段统计窗口 14d。 */
+export const TREND_STRUCTURE_BARS = 14 * BARS_PER_DAY;
 /** 趋势需要的最少有效样本，不足返回 unknown */
-export const TREND_MIN_SAMPLES = 24;
+export const TREND_MIN_SAMPLES = 24 * BARS_PER_HOUR;
 /** 趋势配置版本，阈值写入配置以便缓存与复现 */
-export const TREND_CONFIG_VERSION = 'trend-1h-v1';
+export const TREND_CONFIG_VERSION = 'trend-15m-v2';
 
 // ---------------------------------------------------------------------------
 // 组合回测

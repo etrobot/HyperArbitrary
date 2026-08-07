@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
+  BAR_MS,
   DATASET_VERSION_ALGO,
   HISTORY_END_DRIFT_MS,
-  HOUR_MS,
 } from '../../../shared/constants.js';
 import type {
   CandleBar,
@@ -62,9 +62,9 @@ export function inspectCandleReadiness(input: {
 /**
  * 数据集覆盖统计与 dataset version。
  *
- * 增量判断不能只靠 MIN/MAX（中间缺 bar 会被误判为已覆盖），而必须按 1h 自然
- * 网格检查每个预期小时点是否出现（§3.2 缺口 2）。缺口只统计已完整收盘的小时
- * （t + 1h <= endTime - drift），避免把「正在形成」的最后一根 bar 当成缺口。
+ * 增量判断不能只靠 MIN/MAX（中间缺 bar 会被误判为已覆盖），而必须按 15m
+ * 自然网格检查每个预期点。缺口只统计已完整收盘的 bar
+ * （t + BAR_MS <= endTime - drift），避免把正在形成的最后一根当成缺口。
  */
 export function computeCoverage(input: {
   rows: CoverageRow[];
@@ -81,9 +81,9 @@ export function computeCoverage(input: {
     set.add(row.timestamp);
   }
   const effectiveEnd = input.requestedEnd - HISTORY_END_DRIFT_MS;
-  const startAligned = Math.ceil(input.requestedStart / HOUR_MS) * HOUR_MS;
+  const startAligned = Math.ceil(input.requestedStart / BAR_MS) * BAR_MS;
   const grid: number[] = [];
-  for (let t = startAligned; t + HOUR_MS <= effectiveEnd; t += HOUR_MS) grid.push(t);
+  for (let t = startAligned; t + BAR_MS <= effectiveEnd; t += BAR_MS) grid.push(t);
 
   const symbols: SymbolCoverage[] = [];
   let totalExpected = 0;
@@ -100,7 +100,7 @@ export function computeCoverage(input: {
         presentBars += 1;
         if (gapStart !== null) {
           const span = i - gapStart;
-          gaps.push({ start: grid[gapStart]!, end: grid[i - 1]! + HOUR_MS, missingBars: span });
+          gaps.push({ start: grid[gapStart]!, end: grid[i - 1]! + BAR_MS, missingBars: span });
           gapStart = null;
         }
       } else if (gapStart === null) {
@@ -108,7 +108,7 @@ export function computeCoverage(input: {
       }
     }
     if (gapStart !== null && grid.length > gapStart) {
-      gaps.push({ start: grid[gapStart]!, end: grid[grid.length - 1]! + HOUR_MS, missingBars: grid.length - gapStart });
+      gaps.push({ start: grid[gapStart]!, end: grid[grid.length - 1]! + BAR_MS, missingBars: grid.length - gapStart });
     }
     totalExpected += expectedBars;
     totalPresent += presentBars;

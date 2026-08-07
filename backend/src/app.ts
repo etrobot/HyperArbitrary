@@ -56,7 +56,6 @@ export function createServices(): AppServices {
     hyperliquid,
     markets,
     config.marketSnapshotTtlMs,
-    config.ranking,
   );
   const historyIngest = new HistoryIngestService(hyperliquid, history);
   const paper = new PaperTradingService({

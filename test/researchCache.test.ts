@@ -16,7 +16,7 @@ function result(strategyVersion: string): ResearchResult {
     datasetVersion: 'dataset-cache-test',
     dataCutoff: 100,
     seed: 1,
-    trendConfigVersion: 'trend-1h-v1',
+    trendConfigVersion: 'trend-cache-fixture-v1',
   };
 }
 

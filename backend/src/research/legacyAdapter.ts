@@ -1,8 +1,9 @@
 /**
  * Small, allocation-heavy reference implementation used only by equivalence
- * tests. It intentionally mirrors the pre-MarketFrame pair/lag semantics and
- * is never used by the production API.
+ * tests. It mirrors the current unordered-combination semantics with ordinary
+ * arrays and is never used by the production API.
  */
+import { MIN_VALIDATION_BARS } from '../../../shared/constants.js';
 import type { ResearchConfig } from '../../../shared/types.js';
 import type { ResearchSeries } from './engine.js';
 
@@ -99,32 +100,85 @@ function qValues(values: number[]): number[] {
   return q;
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function candidateScore(candidate: {
+  train: LegacyEvaluation;
+  validation: LegacyEvaluation;
+  qValue: number;
+  permutationEvaluated: boolean;
+  permutationP: number;
+}, config: ResearchConfig): number {
+  const qConfidence = config.fdrQ > 0
+    ? clamp(1 - candidate.qValue / config.fdrQ, 0, 1)
+    : candidate.qValue === 0 ? 1 : 0;
+  const permutationConfidence = candidate.permutationEvaluated
+    ? clamp(1 - candidate.permutationP / 0.05, 0, 1)
+    : 0;
+  return 35 * clamp(candidate.train.edge / 0.1, 0, 1)
+    + 30 * clamp(candidate.validation.edge / 0.1, 0, 1)
+    + 15 * clamp((candidate.validation.accuracy - 0.5) / 0.2, 0, 1)
+    + 10 * clamp(candidate.train.shape, 0, 1)
+    + 5 * qConfidence
+    + 5 * permutationConfidence;
+}
+
 export function runLegacyResearch(input: { series: ResearchSeries[]; config: ResearchConfig; dataCutoff?: number }): LegacyResearchComparable[] {
   const maps = new Map(input.series.map((series) => [series.symbol, returnsFor(series, input.dataCutoff)]));
   const symbols = [...maps.keys()].sort();
-  const timestamps = [...new Set([...maps.values()].flatMap((map) => [...map.keys()]))].sort((a, b) => a - b).slice(-input.config.lookbackBars);
+  const timestamps = [...new Set([...maps.values()].flatMap((map) => [...map.keys()]))].sort((a, b) => a - b);
   const raw: Array<{ leader: string; follower: string; x: number[]; y: number[]; lag: number }> = [];
-  for (const leader of symbols) for (const follower of symbols) {
-    if (leader === follower) continue;
-    const leaderMap = maps.get(leader)!; const followerMap = maps.get(follower)!;
+  for (let leftIndex = 0; leftIndex < symbols.length; leftIndex += 1) for (let rightIndex = leftIndex + 1; rightIndex < symbols.length; rightIndex += 1) {
+    const left = symbols[leftIndex]!;
+    const right = symbols[rightIndex]!;
+    const leftMap = maps.get(left)!; const rightMap = maps.get(right)!;
     const x: number[] = []; const y: number[] = [];
-    for (const timestamp of timestamps) { const xv = leaderMap.get(timestamp); const yv = followerMap.get(timestamp); if (xv !== undefined && yv !== undefined) { x.push(xv); y.push(yv); } }
+    for (const timestamp of timestamps) { const xv = leftMap.get(timestamp); const yv = rightMap.get(timestamp); if (xv !== undefined && yv !== undefined) { x.push(xv); y.push(yv); } }
     if (x.length < input.config.minOverlapBars + input.config.maxLagBars) continue;
-    for (let lag = 1; lag <= input.config.maxLagBars; lag += 1) raw.push({ leader, follower, x, y, lag });
+    const start = Math.max(0, x.length - input.config.lookbackBars);
+    const leftValues = x.slice(start);
+    const rightValues = y.slice(start);
+    for (let lag = 1; lag <= input.config.maxLagBars; lag += 1) {
+      raw.push({ leader: left, follower: right, x: leftValues, y: rightValues, lag });
+      raw.push({ leader: right, follower: left, x: rightValues, y: leftValues, lag });
+    }
   }
   const evaluated = raw.map((candidate) => {
     const split = Math.max(input.config.minOverlapBars, Math.floor(candidate.x.length * input.config.trainRatio));
     const train = evaluate(candidate.x.slice(0, split), candidate.y.slice(0, split), candidate.lag);
-    const validation = candidate.y.length - split > candidate.lag + 10 ? evaluate(candidate.x.slice(split), candidate.y.slice(split), candidate.lag) : { ...train, edge: 0, accuracy: 0, shape: 0, lagged: 0, synchronous: 0, pValue: 1 };
-    return { ...candidate, split, train, validation };
+    const hasValidation = candidate.y.length - split > candidate.lag + MIN_VALIDATION_BARS;
+    const validation = hasValidation
+      ? evaluate(candidate.x.slice(split), candidate.y.slice(split), candidate.lag)
+      : { ...train, edge: 0, accuracy: 0, shape: 0, lagged: 0, synchronous: 0, pValue: 1 };
+    return { ...candidate, split, train, validation, hasValidation };
   });
   const q = qValues(evaluated.map((candidate) => candidate.train.pValue));
-  return evaluated
-    .map((candidate, index) => ({ ...candidate, qValue: q[index] ?? 1 }))
-    .filter((candidate) => candidate.train.edge >= input.config.minLagEdge && candidate.validation.edge >= input.config.minLagEdge && candidate.validation.sign === candidate.train.sign && candidate.validation.accuracy >= 0.5 && candidate.qValue <= input.config.fdrQ)
-    .sort((a, b) => b.train.edge - a.train.edge)
-    .slice(0, Math.max(input.config.maxPairs * 5, input.config.maxPairs))
-    .filter((candidate) => input.config.permutations === 0)
-    .filter((candidate) => candidate.train.pValue <= 0.05)
-    .map((candidate) => ({ pairId: `${candidate.leader}->${candidate.follower}:${candidate.lag}`, leader: candidate.leader, follower: candidate.follower, lag: candidate.lag, sign: candidate.train.sign, lagged: candidate.train.lagged, synchronous: candidate.train.synchronous, edge: candidate.train.edge, accuracy: candidate.train.accuracy, shape: candidate.train.shape, pValue: candidate.train.pValue, qValue: candidate.qValue }));
+  const assessed = evaluated.map((candidate, index) => {
+    const qValue = q[index] ?? 1;
+    const fdrPassed = candidate.train.edge >= input.config.minLagEdge
+      && qValue <= input.config.fdrQ;
+    return {
+      ...candidate,
+      qValue,
+      permutationEvaluated: fdrPassed,
+      permutationP: fdrPassed ? candidate.train.pValue : 1,
+    };
+  });
+  const bestByCombination = new Map<string, typeof assessed[number]>();
+  for (const candidate of assessed) {
+    const key = [candidate.leader, candidate.follower].sort().join('\u0000');
+    const current = bestByCombination.get(key);
+    if (!current
+      || candidateScore(candidate, input.config) > candidateScore(current, input.config)
+      || (candidateScore(candidate, input.config) === candidateScore(current, input.config) && candidate.qValue < current.qValue)
+      || (candidateScore(candidate, input.config) === candidateScore(current, input.config) && candidate.qValue === current.qValue && candidate.lag < current.lag)) {
+      bestByCombination.set(key, candidate);
+    }
+  }
+  return [...bestByCombination.values()]
+    .map((candidate) => ({ pairId: `${candidate.leader}->${candidate.follower}:${candidate.lag}`, leader: candidate.leader, follower: candidate.follower, lag: candidate.lag, sign: candidate.train.sign, lagged: candidate.train.lagged, synchronous: candidate.train.synchronous, edge: candidate.train.edge, accuracy: candidate.train.accuracy, shape: candidate.train.shape, pValue: candidate.permutationP, qValue: candidate.qValue }))
+    .sort((left, right) => left.pairId.localeCompare(right.pairId))
+    .slice(0, input.config.maxPairs);
 }

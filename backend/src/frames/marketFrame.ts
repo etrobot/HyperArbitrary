@@ -2,6 +2,7 @@ import { buildWideMarketColumns } from './polarsAdapter.js';
 import { FEATURE_ENGINE_VERSION, type MarketFrame, type MarketFrameInput } from './types.js';
 export type { MarketFrame } from './types.js';
 import { structuredLog } from '../util/structuredLog.js';
+import { TREND_SHORT_BARS } from '../../../shared/constants.js';
 
 function toColumn(values: Array<number | null>): { values: Float64Array; valid: Uint8Array; nullCount: number } {
   const output = new Float64Array(values.length);
@@ -37,7 +38,7 @@ function symbolMajor(columns: Map<string, Array<number | null>>, symbols: string
 
 export function buildMarketFrame(input: MarketFrameInput): MarketFrame {
   const started = performance.now();
-  const rollingWindow = Math.max(2, Math.trunc(input.rollingWindow ?? 72));
+  const rollingWindow = Math.max(2, Math.trunc(input.rollingWindow ?? TREND_SHORT_BARS[1]));
   const wide = buildWideMarketColumns({ ...input, rollingWindow, dataCutoff: input.dataCutoff });
   const open = symbolMajor(wide.opens, wide.symbols, wide.timestamps.length);
   const close = symbolMajor(wide.closes, wide.symbols, wide.timestamps.length);

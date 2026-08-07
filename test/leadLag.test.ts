@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CandleBar } from '../shared/types.js';
 import { runResearch } from '../backend/src/research/engine.js';
+import { BAR_MS } from '../shared/constants.js';
 
 function bars(symbol: string, returns: number[]): CandleBar[] {
   let price = 100;
   return returns.map((change, index) => {
     const previous = price; price *= Math.exp(change);
-    return { symbol, timestamp: index * 3_600_000, closeTimestamp: (index + 1) * 3_600_000 - 1, open: previous, high: Math.max(previous, price), low: Math.min(previous, price), close: price, volume: 1000, estimatedNotionalVolume: price * 1000 };
+    return { symbol, timestamp: index * BAR_MS, closeTimestamp: (index + 1) * BAR_MS - 1, open: previous, high: Math.max(previous, price), low: Math.min(previous, price), close: price, volume: 1000, estimatedNotionalVolume: price * 1000 };
   });
 }
 

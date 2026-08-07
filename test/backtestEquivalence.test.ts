@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { runBacktest } from '../backend/src/backtest/engine.js';
 import { buildBacktestContext, getBacktestPairFeatures } from '../backend/src/backtest/context.js';
 import { runPortfolioBacktest } from '../backend/src/backtest/portfolioEngine.js';
-import { HOUR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
+import { BAR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
 
 test('旧单配对实现与组合状态机在共同语义配置下逐笔交易和权益等价', () => {
   const leaderReturns = Array.from({ length: 400 }, (_, i) => Math.sin(i * 0.61) * 0.01 + Math.sin(i * 0.17) * 0.003);
@@ -24,7 +24,7 @@ test('旧单配对实现与组合状态机在共同语义配置下逐笔交易�
     stopLossPct: 0.003,
   };
   const oldResult = runBacktest({ pair, leader: series[0]!, follower: series[1]!, config: oldConfig });
-  const context = buildBacktestContext({ series, dataCutoff: 400 * HOUR });
+  const context = buildBacktestContext({ series, dataCutoff: 400 * BAR });
   const features = getBacktestPairFeatures(context, pair);
   assert.ok(features);
   const sigmaScale = features.sigmaSpread * Math.sqrt(oldConfig.maxHoldBars);

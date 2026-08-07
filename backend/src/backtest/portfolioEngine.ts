@@ -8,6 +8,7 @@
  * - 支持 `window` 限定回测时间轴，供寻优做样本内外切分。
  */
 import {
+  BAR_MS,
   BARS_PER_YEAR,
   DEFAULT_PORTFOLIO_GROSS_NOTIONAL_PCT,
   DEFAULT_PORTFOLIO_SYMBOL_EXPOSURE_PCT,
@@ -302,12 +303,14 @@ export function runPortfolioBacktest(input: {
     for (let i = open.length - 1; i >= 0; i -= 1) {
       const pos = at(open, i);
       if (p < pos.entryGlobalIndex) continue;
-      const leaderRate = fundingBySymbol.get(pos.pair.pair.leader)?.get(timestamp);
-      const followerRate = fundingBySymbol.get(pos.pair.pair.follower)?.get(timestamp);
-      fundingSamples += 2;
-      if (leaderRate === undefined) missingFundingSamples += 1;
-      if (followerRate === undefined) missingFundingSamples += 1;
-      pos.funding += -(pos.leaderNotional * pos.leaderDirection * (leaderRate ?? 0) + pos.followerNotional * pos.followerDirection * (followerRate ?? 0));
+      if (timestamp % HOUR_MS === 0) {
+        const leaderRate = fundingBySymbol.get(pos.pair.pair.leader)?.get(timestamp);
+        const followerRate = fundingBySymbol.get(pos.pair.pair.follower)?.get(timestamp);
+        fundingSamples += 2;
+        if (leaderRate === undefined) missingFundingSamples += 1;
+        if (followerRate === undefined) missingFundingSamples += 1;
+        pos.funding += -(pos.leaderNotional * pos.leaderDirection * (leaderRate ?? 0) + pos.followerNotional * pos.followerDirection * (followerRate ?? 0));
+      }
       const cl = markPrice(pos.pair.pair.leader, timestamp);
       const cf = markPrice(pos.pair.pair.follower, timestamp);
       if (cl === null || cf === null) continue;
@@ -552,4 +555,4 @@ function runTimesConstrained(trades: PortfolioTrade[], config: PortfolioBacktest
   return timeoutCount / trades.length > 0.6;
 }
 
-export { HOUR_MS as PORTFOLIO_HOUR_MS, BARS_PER_YEAR as PORTFOLIO_BARS_PER_YEAR };
+export { BAR_MS as PORTFOLIO_BAR_MS, BARS_PER_YEAR as PORTFOLIO_BARS_PER_YEAR };

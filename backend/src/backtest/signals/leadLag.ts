@@ -6,6 +6,8 @@
  * 内联回自己的循环里，都会让「回测通过 → 模拟交易复现」这个链条失效。
  */
 import {
+  MAX_AUTO_HOLD_BARS,
+  MIN_AUTO_HOLD_BARS,
   SIGNAL_MIN_VOLATILITY_SAMPLES,
   SIGNAL_VOLATILITY_LOOKBACK_BARS,
 } from '../../../../shared/constants.js';
@@ -116,7 +118,7 @@ export function resolveMaxHoldBars(lagBars: number, override?: number | null): n
   if (override !== null && override !== undefined && Number.isFinite(override) && override > 0) {
     return Math.trunc(override);
   }
-  return clamp(2 * lagBars, 4, 24);
+  return clamp(2 * lagBars, MIN_AUTO_HOLD_BARS, MAX_AUTO_HOLD_BARS);
 }
 
 /**

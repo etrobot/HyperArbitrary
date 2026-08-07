@@ -63,7 +63,7 @@ test('旧 v3 运行库先迁移任务列，再创建 latest 索引', () => {
 
     const database = new DatabaseClient(path);
     try {
-      assert.equal(database.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '10');
+      assert.equal(database.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '12');
       assert.ok(database.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'research_runs_latest_idx'").get());
       assert.ok(database.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'backtest_runs_latest_idx'").get());
     } finally {

@@ -1,4 +1,5 @@
 import pl from 'nodejs-polars';
+import { BAR_MS, TREND_SHORT_BARS } from '../../../shared/constants.js';
 import type { CandleBar, FundingBar } from '../../../shared/types.js';
 
 export interface WideMarketColumns {
@@ -46,7 +47,7 @@ export function buildWideMarketColumns(input: {
   const start = input.startTime ?? Number.NEGATIVE_INFINITY;
   const end = input.endTime ?? Number.POSITIVE_INFINITY;
   const closeEnd = input.dataCutoff ?? input.endTime ?? Number.POSITIVE_INFINITY;
-  const intervalMs = input.intervalMs ?? 3_600_000;
+  const intervalMs = input.intervalMs ?? BAR_MS;
   const candleSymbols: string[] = []; const candleTimestamps: number[] = []; const candleOpens: number[] = []; const candleCloses: number[] = [];
   const candleKeys = new Set<string>();
   for (const row of input.candles) {
@@ -133,7 +134,7 @@ export function buildWideMarketColumns(input: {
   const rollingMean = new Map<string, Array<number | null>>();
   const rollingStd = new Map<string, Array<number | null>>();
   if (input.includeRolling !== false) {
-    const rollingWindow = Math.max(2, Math.trunc(input.rollingWindow ?? 72));
+    const rollingWindow = Math.max(2, Math.trunc(input.rollingWindow ?? TREND_SHORT_BARS[1]));
     const rollingMeanFrame = returnFrame.select(
       'timestamp',
       ...symbols.map((symbol) => pl.col(symbol).rollingMean({ windowSize: rollingWindow, minPeriods: rollingWindow }).alias(symbol)),

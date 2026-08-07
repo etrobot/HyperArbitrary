@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CandleBar, PairResearchResult } from '../shared/types.js';
 import { runBacktest } from '../backend/src/backtest/engine.js';
+import { BAR_MS } from '../shared/constants.js';
 
 function bars(symbol: string, closes: number[]): CandleBar[] {
-  return closes.map((close, index) => { const previous = index ? (closes[index - 1] ?? close) : close; return { symbol, timestamp: index * 3_600_000, closeTimestamp: (index + 1) * 3_600_000 - 1, open: previous, high: Math.max(previous, close), low: Math.min(previous, close), close, volume: 100, estimatedNotionalVolume: close * 100 }; });
+  return closes.map((close, index) => { const previous = index ? (closes[index - 1] ?? close) : close; return { symbol, timestamp: index * BAR_MS, closeTimestamp: (index + 1) * BAR_MS - 1, open: previous, high: Math.max(previous, close), low: Math.min(previous, close), close, volume: 100, estimatedNotionalVolume: close * 100 }; });
 }
 
 const pair: PairResearchResult = { pairId: 'BTC->ETH:1', leader: 'BTC', follower: 'ETH', lagBars: 1, relationSign: 1, synchronousCorrelation: 0, laggedCorrelation: .8, lagEdge: .8, directionalAccuracy: .7, shapeSimilarity: .8, trainLagEdge: .8, validationLagEdge: .7, validationDirectionalAccuracy: .7, pValue: .01, fdrQValue: .05, hypothesisCount: 1, permutationCount: 200, score: 80, returnBasis: 'raw', startTimestamp: 0, endTimestamp: 0 };

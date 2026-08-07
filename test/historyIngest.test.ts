@@ -7,13 +7,15 @@ import {
   HistoryIngestService,
   MarketHistoryRepository,
 } from '../backend/src/services/klineIngest.js';
+import { BAR_MS, BARS_PER_DAY, HOUR_MS } from '../shared/constants.js';
 
-const HOUR = 60 * 60 * 1000;
+const BAR = BAR_MS;
+const HOUR = HOUR_MS;
 
 function candleRow(timestamp: number): Record<string, string> {
   return {
     t: String(timestamp),
-    T: String(timestamp + HOUR - 1),
+    T: String(timestamp + BAR - 1),
     o: '100',
     h: '101',
     l: '99',
@@ -34,7 +36,7 @@ class FakeClient {
   async candleSnapshot(_symbol: string, startTime: number, endTime: number): Promise<unknown[]> {
     this.candleCalls += 1;
     const rows: unknown[] = [];
-    for (let timestamp = startTime; timestamp < endTime; timestamp += HOUR) {
+    for (let timestamp = startTime; timestamp < endTime; timestamp += BAR) {
       if (timestamp >= this.now) break;
       rows.push(candleRow(timestamp));
     }
@@ -71,15 +73,39 @@ test('并发回补一组合约的 candles 与 funding', async () => {
   try {
     const endTime = now;
     const startTime = endTime - 24 * HOUR;
-    const summary = await ingest.backfillSymbols(['AAA', 'BBB'], { startTime, endTime, concurrency: 2, requestGapMs: 0 });
+    const progress: number[] = [];
+    const summary = await ingest.backfillSymbols(['AAA', 'BBB'], { startTime, endTime, concurrency: 2, requestGapMs: 0, onSymbolCompleted: (_result, completed) => progress.push(completed) });
     assert.equal(summary.requested, 2);
     assert.equal(summary.completed, 2);
     assert.equal(summary.failed, 0);
-    assert.equal(summary.candlesSaved, 48);
+    assert.equal(summary.candlesSaved, 2 * BARS_PER_DAY);
     assert.equal(client.candleCalls, 2); // 两个合约各一次 candleSnapshot
     assert.equal(client.fundingCalls, 2); // 两个合约各一次 fundingHistory
-    assert.equal(repository.candles(['AAA'], startTime, endTime).length, 24);
+    assert.deepEqual(progress, [1, 2]);
+    assert.equal(repository.candles(['AAA'], startTime, endTime).length, BARS_PER_DAY);
     assert.equal(repository.funding('BBB', startTime, endTime).length, 24);
+  } finally {
+    database.close();
+  }
+});
+
+test('研究选池可只回补 candles，入选后再单独回补 funding', async () => {
+  const now = alignedNow();
+  const { database, repository, client, ingest } = setup(now);
+  try {
+    const endTime = now;
+    const startTime = endTime - 24 * HOUR;
+    const candles = await ingest.backfillSymbols(['AAA'], { startTime, endTime, requestGapMs: 0, includeFunding: false });
+    assert.equal(candles.candlesSaved, BARS_PER_DAY);
+    assert.equal(candles.fundingSaved, 0);
+    assert.equal(client.candleCalls, 1);
+    assert.equal(client.fundingCalls, 0);
+    const funding = await ingest.backfillSymbols(['AAA'], { startTime, endTime, requestGapMs: 0, includeCandles: false });
+    assert.equal(funding.candlesSaved, 0);
+    assert.equal(funding.fundingSaved, 24);
+    assert.equal(client.candleCalls, 1);
+    assert.equal(client.fundingCalls, 1);
+    assert.equal(repository.funding('AAA', startTime, endTime).length, 24);
   } finally {
     database.close();
   }
@@ -115,6 +141,32 @@ test('读取旧库中同一小时的毫秒抖动 funding 时合并而不使任�
   }
 });
 
+test('1h 与 15m candle 混存时所有行情读取只返回 15m', () => {
+  const now = alignedNow();
+  const { database, repository } = setup(now);
+  try {
+    const timestamp = now - HOUR;
+    repository.saveCandles([{
+      symbol: 'MIXED', timestamp, closeTimestamp: timestamp + BAR - 1,
+      open: 100, high: 102, low: 99, close: 101, volume: 10, estimatedNotionalVolume: 1_010,
+    }]);
+    database.db.prepare(`
+      INSERT INTO candles
+        (symbol, timestamp, close_timestamp, interval, open, high, low, close, volume, estimated_notional_volume)
+      VALUES (?, ?, ?, '1h', ?, ?, ?, ?, ?, ?)
+    `).run('MIXED', timestamp, timestamp + HOUR - 1, 200, 202, 198, 201, 20, 4_020);
+
+    const rows = repository.candles(['MIXED'], timestamp, now);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.close, 101);
+    assert.equal(repository.countCandles('MIXED', timestamp, now), 1);
+    assert.equal(repository.latestCandleTimestamp('MIXED'), timestamp);
+    assert.equal(repository.earliestCandleTimestamp('MIXED'), timestamp);
+  } finally {
+    database.close();
+  }
+});
+
 test('窗口已覆盖时重复执行不再请求（幂等）', async () => {
   const now = alignedNow();
   const { database, repository, client, ingest } = setup(now);
@@ -126,7 +178,7 @@ test('窗口已覆盖时重复执行不再请求（幂等）', async () => {
     const summary = await ingest.backfillSymbols(['AAA'], { startTime, endTime, concurrency: 1, requestGapMs: 0 });
     assert.equal(summary.candlesSaved, 0);
     assert.equal(client.candleCalls, callsBefore);
-    assert.equal(repository.candles(['AAA'], startTime, endTime).length, 24);
+    assert.equal(repository.candles(['AAA'], startTime, endTime).length, BARS_PER_DAY);
   } finally {
     database.close();
   }
@@ -139,25 +191,25 @@ test('扩展更早窗口只补齐缺口且不重复计数', async () => {
     const endTime = now;
     await ingest.backfillSymbols(['AAA'], { startTime: endTime - 12 * HOUR, endTime, concurrency: 1, requestGapMs: 0 });
     const summary = await ingest.backfillSymbols(['AAA'], { startTime: endTime - 48 * HOUR, endTime, concurrency: 1, requestGapMs: 0 });
-    assert.equal(summary.candlesSaved, 48);
-    assert.equal(repository.candles(['AAA'], endTime - 48 * HOUR, endTime).length, 48);
+    assert.equal(summary.candlesSaved, 48 * 4);
+    assert.equal(repository.candles(['AAA'], endTime - 48 * HOUR, endTime).length, 48 * 4);
   } finally {
     database.close();
   }
 });
 
-test('最新 1h 数据足够新时，不因市场较晚上市而重复回补历史窗口', async () => {
+test('最新 15m 数据足够新时，不因市场较晚上市而重复回补历史窗口', async () => {
   const now = alignedNow();
   const { database, repository, client, ingest } = setup(now);
   try {
     const endTime = now;
     const startTime = endTime - 210 * 24 * HOUR;
     repository.saveCandles([{
-      symbol: 'NEW', timestamp: endTime - HOUR, closeTimestamp: endTime,
+      symbol: 'NEW', timestamp: endTime - BAR, closeTimestamp: endTime - 1,
       open: 100, high: 101, low: 99, close: 100, volume: 1, estimatedNotionalVolume: 100,
     }]);
     repository.saveFunding([{ symbol: 'NEW', timestamp: endTime - HOUR, fundingRate: 0.0001 }]);
-    const summary = await ingest.backfillSymbols(['NEW'], { startTime, endTime, concurrency: 1, requestGapMs: 0, minimumBars: 24, ignorePreListingHistory: true });
+    const summary = await ingest.backfillSymbols(['NEW'], { startTime, endTime, concurrency: 1, requestGapMs: 0, minimumBars: BARS_PER_DAY, ignorePreListingHistory: true });
     assert.equal(summary.failed, 0);
     assert.equal(summary.candlesSaved, 0);
     assert.equal(summary.fundingSaved, 0);

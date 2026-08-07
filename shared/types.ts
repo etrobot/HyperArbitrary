@@ -70,6 +70,8 @@ export interface PairResearchResult {
   leader: string;
   follower: string;
   lagBars: number;
+  /** FFT 峰值抛物线插值得到的亚 bar 滞后；执行仍使用 lagBars 整数网格。 */
+  lagEstimateBars?: number;
   relationSign: 1 | -1;
   synchronousCorrelation: number;
   laggedCorrelation: number;
@@ -135,15 +137,13 @@ export interface ResearchSummary {
   permutationPassedCount?: number;
   /** 经过跨 fold 稳定性过滤的最终候选数。 */
   stableCandidateCount?: number;
-  /** 有足够共同样本并成功得到连续评分的有序配对数。 */
+  /** 有足够共同样本并成功得到连续评分的无序组合数。 */
   rankedCandidateCount?: number;
   selectedPairCount?: number;
   /** 研究轴与统计筛选漏斗；每日研究结果都会填充。 */
   symbolCount?: number;
   /** 去重后的无序组合数：N * (N - 1) / 2。 */
   pairCombinationCount?: number;
-  /** 统计检验覆盖的方向数；每个无序组合包含两个潜在 lead 方向。 */
-  orderedPairCount?: number;
   pairAxisBuiltCount?: number;
   pairAxisRejectedByOverlap?: number;
   pairAxisSampleMin?: number;
@@ -498,7 +498,7 @@ export interface DataCoverage {
 }
 
 // ---------------------------------------------------------------------------
-// 趋势模块（1h 多尺度，七类状态软隶属度）
+// 趋势模块（15m 多尺度，七类状态软隶属度）
 // ---------------------------------------------------------------------------
 
 export type TrendRegime =
@@ -575,7 +575,7 @@ export interface RollingFold {
   permutationPassedCount: number;
   validationPassedCount: number;
   candidates: number;
-  /** 本 fold 得到连续评分的有序配对数，不受显著性硬过滤影响。 */
+  /** 本 fold 得到连续评分的无序组合数，不受显著性硬过滤影响。 */
   rankedCandidates?: number;
   /** 有效收益观测数，分别对应训练、验证和测试窗。 */
   trainValidSamples: number;

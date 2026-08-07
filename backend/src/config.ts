@@ -3,7 +3,6 @@ import { resolve } from 'node:path';
 import {
   COST_FLOOR_MULTIPLE,
   DEFAULT_MAINTENANCE_MARGIN_RATIO,
-  DEFAULT_MARKET_LIMIT,
   DEFAULT_MAX_SYMBOL_EXPOSURE_PCT,
   DEFAULT_PAPER_INITIAL_CAPITAL,
   DEFAULT_PORT,
@@ -11,8 +10,6 @@ import {
   DEFAULT_SNAPSHOT_TTL_MS,
   HYPERLIQUID_INFO_URL,
   HYPERLIQUID_MARKET_ARCHIVE_URL,
-  MAX_SPREAD_BPS,
-  MIN_DAY_NTL_VLM,
   PAPER_EVALUATION_INTERVAL_MS,
 } from '../../shared/constants.js';
 
@@ -40,12 +37,6 @@ export const config = {
     process.env.MARKET_SNAPSHOT_TTL_MS,
     DEFAULT_SNAPSHOT_TTL_MS,
   ),
-  ranking: {
-    limit: positiveInteger(process.env.MARKET_LIMIT, DEFAULT_MARKET_LIMIT),
-    minDayNtlVlm: positiveNumber(process.env.MIN_DAY_NTL_VLM, MIN_DAY_NTL_VLM),
-    maxSpreadBps: positiveNumber(process.env.MAX_SPREAD_BPS, MAX_SPREAD_BPS),
-    allowOnlyIsolated: process.env.ALLOW_ONLY_ISOLATED === 'true',
-  },
   paper: {
     // 调度器默认开启，但没有 paper 账户时它完全空转：只有显式调用
     // POST /api/paper/account 之后才会产生订单。

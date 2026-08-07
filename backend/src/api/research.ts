@@ -62,7 +62,7 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       // check but disappear from the earliest fold.
       const requiredBars = requiredResearchBars(config, options);
       if (body.backfill !== false) {
-        await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, ignorePreListingHistory: true });
+        await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, ignorePreListingHistory: true, includeFunding: false });
       }
       const bars = history.candles(symbols, startTime, endTime);
       const readiness = inspectCandleReadiness({ bars, symbols, requiredBars, endTime });

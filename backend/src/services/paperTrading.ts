@@ -12,6 +12,8 @@
  * 因此进程重启后账户状态可以完整恢复（STRATEGY.md 第 8 节）。
  */
 import {
+  BAR_MS,
+  BARS_PER_HOUR,
   COST_FLOOR_MULTIPLE,
   DEFAULT_MAINTENANCE_MARGIN_RATIO,
   DEFAULT_MAX_LAG_BARS,
@@ -24,6 +26,7 @@ import {
   DEFAULT_TAKER_FEE_RATE,
   DEFAULT_TP_SIGMA_MULT,
   SIGNAL_MIN_VOLATILITY_SAMPLES,
+  HOUR_MS,
 } from '../../../shared/constants.js';
 import type {
   AssetContext,
@@ -57,7 +60,7 @@ import type { DatabaseClient } from '../db/client.js';
 import { DEFAULT_RESEARCH_CONFIG } from '../research/engine.js';
 import type { ResearchRunRepository } from '../repositories/pairs.js';
 import type { PaperRepository } from '../repositories/paper.js';
-import { HOUR, type HistoryIngestService, type MarketHistoryRepository } from './klineIngest.js';
+import type { HistoryIngestService, MarketHistoryRepository } from './klineIngest.js';
 import { computeCoverage } from './dataCoverage.js';
 import { buildBacktestContext, getBacktestPairFeatures, markPriceFromContext, trendProfileFromContext, type BacktestContext } from '../backtest/context.js';
 import { runInWorker } from './workerRunner.js';
@@ -75,7 +78,7 @@ export const DEFAULT_PAPER_CONFIG: PaperTradingConfig = {
   takeProfitSigmaMult: DEFAULT_TP_SIGMA_MULT,
   stopLossSigmaMult: DEFAULT_SL_SIGMA_MULT,
   maxHoldBars: null,
-  lookbackBars: 240,
+  lookbackBars: 240 * BARS_PER_HOUR,
   researchTtlMs: DEFAULT_RESEARCH_TTL_MS,
 };
 
@@ -104,8 +107,8 @@ export interface PaperTradingDeps {
   defaultInitialCapital?: number;
 }
 
-function alignToHour(timestamp: number): number {
-  return Math.floor(timestamp / HOUR) * HOUR;
+function alignToBar(timestamp: number): number {
+  return Math.floor(timestamp / BAR_MS) * BAR_MS;
 }
 
 /** 向下取整到该市场的 szDecimals：宁可名义略小，也不要超出仓位上限。 */
@@ -117,8 +120,8 @@ function roundSize(size: number, szDecimals: number): number {
 /**
  * 缓存版研究结果来源。
  *
- * Top 50 一次扫描包含 `N * (N-1) * maxLag` 个假设加置换检验，按小时重跑既慢又
- * 没有意义（1h 级 Lead-Lag 关系不会每小时变化）。默认 24 小时才重扫一次，
+ * Top 50 一次扫描包含 `C(N,2)` 个组合、每组合若干正负 lag 假设和置换检验；
+ * 每根 15m bar 都重扫没有意义。默认 24 小时才重扫一次，
  * 结果落在 `research_runs`。
  */
 export class CachedResearchProvider implements PaperResearchProvider {
@@ -137,10 +140,10 @@ export class CachedResearchProvider implements PaperResearchProvider {
     const symbols = snapshot.rankings.map((item) => item.symbol);
     if (symbols.length < 2) return { pairs: [], generatedAt: null };
 
-    // The cutoff is part of the cache contract. Hour alignment keeps the TTL
-    // cache reusable within one hourly data boundary.
-    const endTime = alignToHour(Date.now());
-    const startTime = endTime - (config.lookbackBars + config.maxLagBars + 24) * HOUR;
+    // The cutoff is part of the cache contract. 15m alignment keeps the TTL
+    // cache reusable within one closed-bar boundary.
+    const endTime = alignToBar(Date.now());
+    const startTime = endTime - (config.lookbackBars + config.maxLagBars + 24 * BARS_PER_HOUR) * BAR_MS;
     await this.ingest?.backfillSymbols(symbols, { startTime, endTime });
 
     const bars = this.history.candles(symbols, startTime, endTime);
@@ -288,7 +291,7 @@ export class PaperTradingService {
       // 行情不可用时仍返回账本；未实现盈亏留空，由前端按 marketCapturedAt 标注。
     }
 
-    const barTimestamp = alignToHour(Date.now());
+    const barTimestamp = alignToBar(Date.now());
     const views = this.deps.repository
       .openPositions(account.id)
       .map((position) => this.viewPosition(position, market, barTimestamp));
@@ -405,17 +408,17 @@ export class PaperTradingService {
       returnPct: marked.unrealizedPnl === null || position.notional <= 0
         ? null
         : ((marked.unrealizedPnl - position.entryFee) / position.notional) * 100,
-      heldBars: Math.max(0, Math.round((barTimestamp - position.entryBarTimestamp) / HOUR)),
+      heldBars: Math.max(0, Math.round((barTimestamp - position.entryBarTimestamp) / BAR_MS)),
     };
   }
 
   // -------------------------------------------------------------------------
-  // 小时评估
+  // 15m bar 评估
   // -------------------------------------------------------------------------
 
   async evaluate(options?: { now?: number }): Promise<PaperEvaluationResult> {
     const now = options?.now ?? Date.now();
-    const barTimestamp = alignToHour(now);
+    const barTimestamp = alignToBar(now);
     const account = this.deps.repository.currentAccount();
     const base: PaperEvaluationResult = {
       status: 'no_account',
@@ -450,7 +453,7 @@ export class PaperTradingService {
       symbols.add(pair.follower);
     }
     const historyStartTime = barTimestamp
-      - (account.config.lookbackBars + DEFAULT_MAX_LAG_BARS + 24) * HOUR;
+      - (account.config.lookbackBars + DEFAULT_MAX_LAG_BARS + 24 * BARS_PER_HOUR) * BAR_MS;
     if (symbols.size && this.deps.ingest) {
       await this.deps.ingest.backfillSymbols([...symbols], { startTime: historyStartTime, endTime: now });
     }
@@ -479,7 +482,7 @@ export class PaperTradingService {
   /** 手动平掉一个配对，平仓原因记为 manual。 */
   async closePairPosition(pairKey: string, options?: { now?: number }): Promise<PaperTrade | null> {
     const now = options?.now ?? Date.now();
-    const barTimestamp = alignToHour(now);
+    const barTimestamp = alignToBar(now);
     const account = this.deps.repository.currentAccount();
     if (!account) return null;
     const position = this.deps.repository
@@ -549,7 +552,7 @@ export class PaperTradingService {
           funding: position.fundingAccrued,
           entryFee: position.entryFee,
           notional: position.notional,
-          heldBars: Math.round((barTimestamp - position.entryBarTimestamp) / HOUR),
+          heldBars: Math.round((barTimestamp - position.entryBarTimestamp) / BAR_MS),
           takeProfitPct: position.takeProfitPct,
           stopLossPct: position.stopLossPct,
           maxHoldBars: position.maxHoldBars,
@@ -685,28 +688,34 @@ export class PaperTradingService {
    * （DATA_MODEL 第 4 节），等回补补齐后下一次评估自然会补上。
    */
   private settleFunding(position: PaperPosition, barTimestamp: number): FundingSettlement {
-    const from = position.fundingSettledThrough + 1;
-    const to = barTimestamp + 1;
-    if (from >= to) return { amount: 0, samples: 0, missingSamples: 0 };
-    const leaderRows = this.deps.history.funding(position.leaderLeg.symbol, from, to);
-    const followerRows = this.deps.history.funding(position.followerLeg.symbol, from, to);
-    const expectedHours = Math.max(0, Math.floor((to - from) / HOUR));
+    const firstHour = Math.floor(position.fundingSettledThrough / HOUR_MS) * HOUR_MS + HOUR_MS;
+    const lastHour = Math.floor(barTimestamp / HOUR_MS) * HOUR_MS;
+    if (firstHour > lastHour) return { amount: 0, samples: 0, missingSamples: 0 };
+    const to = lastHour + 1;
+    const leaderRows = this.deps.history.funding(position.leaderLeg.symbol, firstHour, to);
+    const followerRows = this.deps.history.funding(position.followerLeg.symbol, firstHour, to);
+    const leaderByHour = new Map(leaderRows.map((row) => [row.timestamp, row.fundingRate]));
+    const followerByHour = new Map(followerRows.map((row) => [row.timestamp, row.fundingRate]));
+    const expectedHours = Math.floor((lastHour - firstHour) / HOUR_MS) + 1;
     const expectedSamples = expectedHours * 2;
-    const missingSamples = Math.max(0, expectedHours - leaderRows.length) + Math.max(0, expectedHours - followerRows.length);
-    if (!leaderRows.length && !followerRows.length) return { amount: 0, samples: expectedSamples, missingSamples };
+    let missingSamples = 0;
+    for (let hour = firstHour; hour <= lastHour; hour += HOUR_MS) {
+      if (!leaderByHour.has(hour)) missingSamples += 1;
+      if (!followerByHour.has(hour)) missingSamples += 1;
+    }
 
     let accrued = 0;
     let watermark = position.fundingSettledThrough;
-    for (const row of leaderRows) {
-      // 多头支付正 funding，空头收取；与回测引擎同号。
-      accrued -= position.leaderLeg.notional * position.leaderLeg.direction * row.fundingRate;
-      watermark = Math.max(watermark, row.timestamp);
+    // 只推进连续且双腿齐全的小时；有缺口时保留水位，回补后再一次性补结算。
+    for (let hour = firstHour; hour <= lastHour; hour += HOUR_MS) {
+      const leaderRate = leaderByHour.get(hour);
+      const followerRate = followerByHour.get(hour);
+      if (leaderRate === undefined || followerRate === undefined) break;
+      accrued -= position.leaderLeg.notional * position.leaderLeg.direction * leaderRate;
+      accrued -= position.followerLeg.notional * position.followerLeg.direction * followerRate;
+      watermark = hour;
     }
-    for (const row of followerRows) {
-      accrued -= position.followerLeg.notional * position.followerLeg.direction * row.fundingRate;
-      watermark = Math.max(watermark, row.timestamp);
-    }
-    this.deps.repository.updatePositionFunding(
+    if (watermark > position.fundingSettledThrough) this.deps.repository.updatePositionFunding(
       position.id,
       position.fundingAccrued + accrued,
       watermark,
@@ -882,10 +891,10 @@ export class PaperTradingService {
     lookbackBars: number,
     context?: BacktestContext,
   ): PairReturns | null {
-    const latestHourlySegment = (timestamps: number[]): number[] => {
+    const latestBarSegment = (timestamps: number[]): number[] => {
       if (!timestamps.length) return [];
       let segmentStart = timestamps.length - 1;
-      while (segmentStart > 0 && timestamps[segmentStart]! - timestamps[segmentStart - 1]! === HOUR) segmentStart -= 1;
+      while (segmentStart > 0 && timestamps[segmentStart]! - timestamps[segmentStart - 1]! === BAR_MS) segmentStart -= 1;
       return timestamps.slice(Math.max(segmentStart, timestamps.length - (lookbackBars + 2)));
     };
     if (context) {
@@ -901,7 +910,7 @@ export class PaperTradingService {
             && Number.isFinite(follower.close) && follower.close > 0;
         })
         .sort((a, b) => a - b)
-      const segment = latestHourlySegment(timestamps);
+      const segment = latestBarSegment(timestamps);
       if (segment.length < SIGNAL_MIN_VOLATILITY_SAMPLES + 2) return null;
       const leaderReturns: number[] = [];
       const followerReturns: number[] = [];
@@ -918,7 +927,7 @@ export class PaperTradingService {
       }
       return { leaderReturns, followerReturns, lastTimestamp: segment.at(-1)! };
     }
-    const startTime = barTimestamp - (lookbackBars + 2) * HOUR;
+    const startTime = barTimestamp - (lookbackBars + 2) * BAR_MS;
     const bars = this.deps.history.candles([pair.leader, pair.follower], startTime, barTimestamp);
     const leaderCloses = new Map<number, number>();
     const followerCloses = new Map<number, number>();
@@ -930,7 +939,7 @@ export class PaperTradingService {
     const timestamps = [...leaderCloses.keys()]
       .filter((timestamp) => followerCloses.has(timestamp))
       .sort((a, b) => a - b);
-    const segment = latestHourlySegment(timestamps);
+    const segment = latestBarSegment(timestamps);
     if (segment.length < SIGNAL_MIN_VOLATILITY_SAMPLES + 2) return null;
 
     const leaderReturns: number[] = [];
@@ -991,8 +1000,8 @@ export class PaperTradingService {
       if (!leaderMarket || !followerMarket) { skip(pair, 'missing_price', null); continue; }
 
       const returns = this.pairReturns(pair, barTimestamp, config.lookbackBars, context);
-      // 最近一根已收盘 bar 必须就是上一个小时，否则是陈旧数据，不能当作新冲击。
-      if (!returns || returns.lastTimestamp < barTimestamp - HOUR) {
+      // 最近一根已收盘 bar 必须就是上一个 15m bar，否则是陈旧数据。
+      if (!returns || returns.lastTimestamp < barTimestamp - BAR_MS) {
         skip(pair, 'insufficient_history', null);
         continue;
       }
@@ -1019,7 +1028,7 @@ export class PaperTradingService {
       if (!signal.triggered) { skip(pair, 'no_signal', signal.z); continue; }
 
       if (config.trendFilter !== 'off') {
-        // Paper 在当前整点评估上一根已收盘 bar；barTimestamp 本身通常还没有
+        // Paper 在当前 15m 边界评估上一根已收盘 bar；barTimestamp 本身通常还没有
         // candle，因此趋势必须与冲击信号使用同一个 lastTimestamp。
         const profile = context && latestGlobalIndex !== undefined
           ? trendProfileFromContext(context, pair.follower, latestGlobalIndex)
@@ -1138,7 +1147,7 @@ export class PaperTradingService {
         entryFee,
         entrySlippage,
         fundingAccrued: 0,
-        // 开仓这一小时的 funding 不由本仓位承担，从下一小时开始计提。
+        // 开仓所在小时的 funding 不由本仓位承担，从下一完整小时开始计提。
         fundingSettledThrough: barTimestamp,
         takeProfitPct,
         stopLossPct,

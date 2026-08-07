@@ -1,7 +1,7 @@
 /**
- * 1h 多尺度趋势状态模块（Phase 4）。
+ * 15m 多尺度趋势状态模块（Phase 4）。
  *
- * 设计原则（docs/OPTIMIZE_PLAN.md §8）：
+ * 设计原则（docs/STRATEGY.md）：
  * - 连续特征，不使用脆弱的多层硬阈值。
  * - 七类状态用软隶属度，置信度取主/次隶属度差距。
  * - 只能读取观察时点「及之前」的数据，调用方负责传入截至该时刻的 bar 快照，
@@ -10,13 +10,14 @@
  * - 阈值集中在 `TREND_THRESHOLDS`（带配置版本），便于用历史分布重新校准。
  */
 import {
-  TREND_BASELINE_HOURS,
+  BARS_PER_HOUR,
+  TREND_BASELINE_BARS,
   TREND_CONFIG_VERSION,
-  TREND_LONG_HOURS,
-  TREND_MEDIUM_HOURS,
+  TREND_LONG_BARS,
+  TREND_MEDIUM_BARS,
   TREND_MIN_SAMPLES,
-  TREND_SHORT_HOURS,
-  TREND_STRUCTURE_HOURS,
+  TREND_SHORT_BARS,
+  TREND_STRUCTURE_BARS,
 } from '../../../shared/constants.js';
 import type {
   CandleBar,
@@ -127,30 +128,32 @@ export function computeTrendFeatures(input: {
   const tail = (n: number): number[] => closes.slice(Math.max(0, closes.length - n));
   const retsAll = returns(closes);
   const retsTail = (n: number): number[] => retsAll.slice(Math.max(0, retsAll.length - n));
-  const hr = (n: number): number[] => tail(TREND_BASELINE_HOURS).slice(-n);
+  const bars = (n: number): number[] => tail(TREND_BASELINE_BARS).slice(-n);
 
-  const ret24h = closes.length > 24 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 25]!) : 0;
-  const ret72h = closes.length > 72 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 73]!) : 0;
-  const vol24h = stdev(retsTail(24));
-  const vol72h = stdev(retsTail(72));
-  const logCloses30d = hr(TREND_LONG_HOURS).map((c) => Math.log(c));
-  const { slope: slope30d } = olsSlope(logCloses30d);
-  const slope7d = olsSlope(hr(TREND_MEDIUM_HOURS[0]!).map((c) => Math.log(c)));
-  const slope14d = olsSlope(hr(TREND_MEDIUM_HOURS[1]!).map((c) => Math.log(c)));
-  const window = tail(TREND_LONG_HOURS);
+  const short24 = TREND_SHORT_BARS[0];
+  const short72 = TREND_SHORT_BARS[1];
+  const ret24h = closes.length > short24 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 1 - short24]!) : 0;
+  const ret72h = closes.length > short72 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 1 - short72]!) : 0;
+  const vol24h = stdev(retsTail(short24));
+  const vol72h = stdev(retsTail(short72));
+  const logCloses30d = bars(TREND_LONG_BARS).map((c) => Math.log(c));
+  const slope30d = olsSlope(logCloses30d).slope * BARS_PER_HOUR;
+  const slope7dRaw = olsSlope(bars(TREND_MEDIUM_BARS[0]!).map((c) => Math.log(c)));
+  const slope14dRaw = olsSlope(bars(TREND_MEDIUM_BARS[1]!).map((c) => Math.log(c)));
+  const window = tail(TREND_LONG_BARS);
   const windowHigh = Math.max(...window);
   const windowLow = Math.min(...window);
   const drawdown30d = maxDrawdown(window);
   const rangePosition = windowHigh > windowLow ? (closes[closes.length - 1]! - windowLow) / (windowHigh - windowLow) : 0.5;
-  const baseline = hr(TREND_BASELINE_HOURS);
+  const baseline = bars(TREND_BASELINE_BARS);
   const volumeRatio72h = baseline.length && vols.length
-    ? mean(vols.slice(-72)) / Math.max(1e-12, mean(vols.slice(-Math.min(TREND_BASELINE_HOURS, vols.length))))
+    ? mean(vols.slice(-short72)) / Math.max(1e-12, mean(vols.slice(-Math.min(TREND_BASELINE_BARS, vols.length))))
     : 0;
   const baselineRets = returns(baseline);
-  const volRatio72h = stdev(baselineRets) > 1e-9 ? stdev(retsTail(72)) / stdev(baselineRets) : 0;
+  const volRatio72h = stdev(baselineRets) > 1e-9 ? stdev(retsTail(short72)) / stdev(baselineRets) : 0;
 
   // 结构：中轴穿越 + 独立回调段（窗口=14d）
-  const structure = tail(TREND_STRUCTURE_HOURS);
+  const structure = tail(TREND_STRUCTURE_BARS);
   const mid = mean(structure);
   let midCrossings = 0;
   for (let i = 1; i < structure.length; i += 1) {
@@ -164,16 +167,16 @@ export function computeTrendFeatures(input: {
   }
   let timeSinceHigh30d = 0;
   for (let i = window.length - 1; i >= 0; i -= 1) {
-    if (at(window, i) >= windowHigh * 0.999) { timeSinceHigh30d = window.length - 1 - i; break; }
+    if (at(window, i) >= windowHigh * 0.999) { timeSinceHigh30d = (window.length - 1 - i) / BARS_PER_HOUR; break; }
   }
-  const wins24 = tail(24); const wins72 = tail(72);
+  const wins24 = tail(short24); const wins72 = tail(short72);
   const fundingRates = (input.funding ?? []).map((f) => f.fundingRate);
   const fundingExtreme = fundingRates.length ? Math.max(...fundingRates.map(Math.abs)) : 0;
 
   return {
     ret24h, ret72h, vol24h, vol72h,
-    slope7d: slope7d.slope, slope14d: slope14d.slope,
-    r2_7d: slope7d.r2, r2_14d: slope14d.r2,
+    slope7d: slope7dRaw.slope * BARS_PER_HOUR, slope14d: slope14dRaw.slope * BARS_PER_HOUR,
+    r2_7d: slope7dRaw.r2, r2_14d: slope14dRaw.r2,
     slope30d, drawdown30d, rangePosition,
     volumeRatio72h, volRatio72h,
     midCrossings, pullbackSegments, timeSinceHigh30d,

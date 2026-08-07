@@ -7,7 +7,7 @@ import { MarketDataService } from '../backend/src/services/marketData.js';
 const database = new DatabaseClient(config.databasePath);
 try {
   const markets = new MarketRepository(database);
-  const service = new MarketDataService(new HyperliquidClient(config.hyperliquidInfoUrl), markets, 0, config.ranking);
+  const service = new MarketDataService(new HyperliquidClient(config.hyperliquidInfoUrl), markets, 0);
   const snapshot = await service.rankings(true);
   console.log(JSON.stringify({ capturedAt: snapshot.capturedAt, universeCount: snapshot.universeCount, eligibleCount: snapshot.eligibleCount }, null, 2));
 } finally {

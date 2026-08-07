@@ -50,14 +50,3 @@ export function buildResearchMatrix(series: ResearchSeries[], options?: { lookba
   }
   return { frame, symbols: frame.symbols, timestamps: selected, values, valid, width: selected.length };
 }
-
-export function matrixRows(matrix: ResearchMatrix, leader: string, follower: string): Array<{ t: number; x: number; y: number }> {
-  const li = matrix.symbols.indexOf(leader); const fi = matrix.symbols.indexOf(follower);
-  if (li < 0 || fi < 0) return [];
-  const rows: Array<{ t: number; x: number; y: number }> = [];
-  for (let t = 0; t < matrix.width; t += 1) {
-    const xOffset = li * matrix.width + t; const yOffset = fi * matrix.width + t;
-    if (matrix.valid[xOffset] && matrix.valid[yOffset]) rows.push({ t: matrix.timestamps[t]!, x: matrix.values[xOffset]!, y: matrix.values[yOffset]! });
-  }
-  return rows;
-}

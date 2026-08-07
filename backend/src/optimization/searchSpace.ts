@@ -3,6 +3,7 @@
  * 结构参数。搜索轴定义留在这里，避免阈值/范围散落在业务代码中。
  */
 import type { OptimizationAxis, PortfolioBacktestConfig } from '../../../shared/types.js';
+import { BARS_PER_HOUR } from '../../../shared/constants.js';
 import { DEFAULT_PORTFOLIO_CONFIG } from '../backtest/portfolioEngine.js';
 
 /** 固定（不搜索）的进口参数 */
@@ -17,7 +18,7 @@ export const DEFAULT_SEARCH_AXES: OptimizationAxis[] = [
   { key: 'signalZ', min: 1.5, max: 3.5, step: 0.5 },
   { key: 'takeProfitSigmaMult', min: 1.0, max: 4.0, step: 0.5 },
   { key: 'stopLossSigmaMult', min: 1.5, max: 5.0, step: 0.5 },
-  { key: 'maxHoldBars', min: 4, max: 24, step: 2, integer: true },
+  { key: 'maxHoldBars', min: 4 * BARS_PER_HOUR, max: 24 * BARS_PER_HOUR, step: 2 * BARS_PER_HOUR, integer: true },
   { key: 'costFloorMultiple', min: 1, max: 6, step: 1, integer: true },
   { key: 'leverage', min: 1, max: 3, step: 1, integer: true },
 ];
