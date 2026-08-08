@@ -129,4 +129,4 @@ Lead-Lag 候选规模是 `C(N,2)`；每个组合内部扫描两个方向，因�
 - 趋势：`trend-5m-v2`
 - 数据库 schema：v15
 
-实现与验收细节见 [策略说明](docs/STRATEGY.md)、[数据模型](docs/DATA_MODEL.md) 和 [研究与回测实现](docs/backtest_optimize.md)。正式入口均为异步 runs API，任务结果包含 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本；当前开发命名空间为 `hyperarbitrary.v16`，旧命名空间/旧策略结果不会恢复或命中。
+实现与验收细节见 [策略说明](docs/STRATEGY.md)、[数据模型](docs/DATA_MODEL.md) 和 [研究与回测参数联合优化](docs/backtest_optimize_function.md)。正式入口均为异步 runs API，任务结果包含 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本；当前开发命名空间为 `hyperarbitrary.v16`，旧命名空间/旧策略结果不会恢复或命中。

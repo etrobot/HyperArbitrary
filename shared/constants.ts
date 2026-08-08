@@ -149,3 +149,54 @@ export const DEFAULT_COORDINATE_MAX_ITER = 3;
 export const DEFAULT_MULTI_START_SEEDS = 4;
 /** 邻域稳健性：每轴邻域探测数量 */
 export const DEFAULT_SENSITIVITY_NEIGHBOR_STEPS = 3;
+
+// ---------------------------------------------------------------------------
+// 研究与回测参数联合优化
+// ---------------------------------------------------------------------------
+
+/** 联合优化默认内层折数 */
+export const DEFAULT_JOINT_INNER_FOLDS = 3;
+/** 开发区间中最终测试窗占全部时钟的比例 */
+export const DEFAULT_JOINT_FINAL_TEST_RATIO = 0.2;
+/** 可用验证折低于该值时候选不参与推荐 */
+export const DEFAULT_JOINT_MIN_VALID_FOLDS = 2;
+/** 默认成本压力场景（基准 / 保守 / 极端 滑点 bps） */
+export const DEFAULT_JOINT_COST_SCENARIOS_BPS = [0, 2, 5] as const;
+/** 联合任务默认 seed */
+export const DEFAULT_JOINT_SEED = 7;
+/** 研究候选数量硬上限 */
+export const MAX_RESEARCH_CANDIDATES = 40;
+/** 联合候选进入内层的最大数量 */
+export const MAX_SHORTLISTED_CANDIDATES = 10;
+/** 联合模式禁止退化为同窗样本外的历史最低 bar 数 */
+export const MIN_JOINT_SCHEDULE_BARS = 6 * BARS_PER_HOUR;
+/** 最终测试窗最少 bar 数，不足时任务失败而非降级 */
+export const MIN_JOINT_FINAL_TEST_BARS = 12 * BARS_PER_HOUR;
+/** 每个验证折最少 bar 数（与滚动研究口径一致） */
+export const MIN_JOINT_VALIDATION_BARS = 12 * BARS_PER_HOUR;
+/** 单候选交易 trial 预算上限 */
+export const MAX_TRADE_TRIALS_PER_CANDIDATE = 400;
+/** 稳健目标权重（版本化常量，不在前端自由输入） */
+export const JOINT_OBJECTIVE_WEIGHTS = {
+  foldDispersion: 0.35,
+  worstFoldDrawdown: 0.5,
+  costFragility: 0.25,
+  parameterSensitivity: 0.2,
+  pairStability: 0.1,
+} as const;
+export const JOINT_OBJECTIVE_VERSION = 'joint-objective-v1';
+
+/** 预算档位：研究候选 / 入围候选 / 每候选交易 trials */
+export const JOINT_BUDGET_PRESETS = {
+  quick: { maxResearchCandidates: 8, shortlistedCandidates: 3, tradeTrialsPerCandidate: 60, innerFolds: 2 },
+  standard: { maxResearchCandidates: 12, shortlistedCandidates: 4, tradeTrialsPerCandidate: 120, innerFolds: 3 },
+  deep: { maxResearchCandidates: 24, shortlistedCandidates: 6, tradeTrialsPerCandidate: 250, innerFolds: 4 },
+} as const;
+export type JointBudgetPresetKey = keyof typeof JOINT_BUDGET_PRESETS;
+
+/** 廉价筛选阶段使用的置换检验次数（不作为最终报告参数） */
+export const SCREENING_PERMUTATIONS = 30;
+/** 联合优化 wall-clock 超时（毫秒）；超时后协作取消并标记 failed */
+export const JOINT_OPTIMIZATION_TIMEOUT_MS = 45 * 60 * 1000;
+/** 交易-only 优化 wall-clock 超时 */
+export const TRADE_OPTIMIZATION_TIMEOUT_MS = 20 * 60 * 1000;

@@ -1,6 +1,7 @@
 import type {
   BackfillRun,
   CandleBar,
+  JointOptimizationResult,
   MarketRankingSnapshot,
   PaperAccountSnapshot,
   PaperEvaluationResult,
@@ -130,3 +131,55 @@ export const fetchPaper = () => request<PaperAccountSnapshot>('/paper');
 export const createPaperAccount = (initialCapital: number, config?: Partial<PaperTradingConfig>) => request<PaperAccountSnapshot>('/paper/account', { method: 'POST', body: JSON.stringify({ initialCapital, config }) });
 export const runPaperEvaluation = () => request<PaperEvaluationResult>('/paper/evaluate', { method: 'POST' });
 export const closePaperPosition = (pairKey: string) => request<PaperTrade>('/paper/close', { method: 'POST', body: JSON.stringify({ pairKey }) });
+
+// ---------------------------------------------------------------------------
+// 研究与回测参数联合优化
+// ---------------------------------------------------------------------------
+
+export interface JointOptimizationRunView extends PersistedRun<JointOptimizationResult> {
+  mode?: 'joint' | 'trade_only';
+}
+
+export const estimateJointOptimization = (input: {
+  mode: 'joint' | 'trade_only';
+  preset?: string;
+  budget?: { preset?: string };
+  validation?: unknown;
+}) =>
+  request<import('../../../shared/types').JointOptimizationBudgetEstimate>('/optimization/estimate', {
+    method: 'POST',
+    body: JSON.stringify({
+      mode: input.mode,
+      budget: input.budget ?? (input.preset ? { preset: input.preset } : undefined),
+      validation: input.validation,
+    }),
+  });
+
+export const createJointOptimizationRun = (input: import('../../../shared/types').JointOptimizationRequest) =>
+  request<{ id: string; status: string; estimate?: import('../../../shared/types').JointOptimizationBudgetEstimate }>('/optimization/runs', { method: 'POST', body: JSON.stringify(input) });
+
+export const fetchJointOptimizationRun = (id: string) => request<JointOptimizationRunView>(`/optimization/runs/${id}`);
+export const cancelJointOptimizationRun = (id: string) => request<{ id: string; status: string }>(`/optimization/runs/${id}/cancel`, { method: 'POST' });
+export const fetchJointOptimizationTrials = (id: string) => request<import('../../../shared/types').JointOptimizationTrial[]>(`/optimization/runs/${id}/trials`);
+export const fetchJointOptimizationCandidates = (id: string) => request<import('../../../shared/types').ResearchCandidateResult[]>(`/optimization/runs/${id}/candidates`);
+export const fetchJointOptimizationFolds = (id: string) => request<import('../../../shared/types').JointFoldMetric[][]>(`/optimization/runs/${id}/folds`);
+export const fetchJointOptimizationCostScenarios = (id: string) => request<import('../../../shared/types').CostScenarioMetric[][]>(`/optimization/runs/${id}/cost-scenarios`);
+
+export async function waitForJointOptimization(
+  id: string,
+  onUpdate: (run: JointOptimizationRunView) => void,
+): Promise<JointOptimizationRunView> {
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const run = await fetchJointOptimizationRun(id);
+      failures = 0;
+      onUpdate(run);
+      if (['completed', 'failed', 'cancelled'].includes(run.status)) return run;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 6) throw error;
+    }
+  }
+}

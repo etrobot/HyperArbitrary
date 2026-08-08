@@ -10,7 +10,7 @@ function workerUrl(name: string): URL {
     : new URL(`../workers/${name}.js`, import.meta.url);
 }
 
-export function runInWorker<TMessage, TResult>(name: string, message: TMessage, options?: { signal?: AbortSignal; onProgress?: (progress: number) => void }): Promise<TResult> {
+export function runInWorker<TMessage, TResult>(name: string, message: TMessage, options?: { signal?: AbortSignal; onProgress?: (progress: number, stage?: string) => void }): Promise<TResult> {
   return new Promise((resolve, reject) => {
     const started = performance.now();
     structuredLog({ level: 'info', module: 'workerRunner', stage: 'worker_start', operation: name });
@@ -32,10 +32,10 @@ export function runInWorker<TMessage, TResult>(name: string, message: TMessage, 
     };
     const onAbort = () => finish(() => reject(new Error(`${name} cancelled`)));
     worker.once('error', (error) => finish(() => reject(error)));
-    worker.on('message', (message: WorkerResult<TResult> & { type?: string; progress?: number }) => {
+    worker.on('message', (message: WorkerResult<TResult> & { type?: string; progress?: number; stage?: string }) => {
       if (message.type === 'progress') {
         if (typeof message.progress === 'number' && Number.isFinite(message.progress)) {
-          options?.onProgress?.(Math.min(1, Math.max(0, message.progress)));
+          options?.onProgress?.(Math.min(1, Math.max(0, message.progress)), typeof message.stage === 'string' ? message.stage : undefined);
         }
         return;
       }

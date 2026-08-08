@@ -48,6 +48,9 @@ test('daily_candle_notional 只读取前一个完整 UTC 日的独立日 K，且
   }]);
   assert.deepEqual(history.dailyCandleNotional(asOf, 50).map((row) => row.symbol), ['A', 'B', 'FUTURE']);
   assert.deepEqual(history.dailyCandleNotional(DAY_MS, 50), []);
+  // asOf 落在「未收盘的当天」时，应能回退到最近完整日
+  assert.equal(history.latestCompleteDailyUniverseDay(asOf + DAY_MS / 2, 3), DAY_MS);
+  assert.deepEqual(history.dailyCandleNotionalOnDay(DAY_MS, asOf + DAY_MS / 2, 50).map((row) => row.symbol), ['A', 'B', 'FUTURE']);
   database.close();
 });
 

@@ -58,7 +58,7 @@ test('旧 schema 明确拒绝启动，不做开发期兼容迁移', () => {
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '14');
     `);
     oldDatabase.close();
-    assert.throws(() => new DatabaseClient(path), /当前代码需要 15.*不提供向后兼容迁移/);
+    assert.throws(() => new DatabaseClient(path), /当前代码需要 16.*不提供向后兼容迁移/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

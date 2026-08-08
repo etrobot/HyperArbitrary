@@ -22,7 +22,7 @@ candles + funding_rates
 
 ## 2. Schema 版本
 
-当前 `SCHEMA_VERSION = 15`。启动时必须读取到完全匹配的 schema 版本；开发阶段不执行旧版本迁移，也不尝试从旧字段猜测数据语义。旧数据库需要显式整理或重建。
+当前 `SCHEMA_VERSION = 16`。启动时优先要求完全匹配；从 v15 到 v16 仅允许轻量原地迁移（`CREATE TABLE IF NOT EXISTS` 新增联合优化明细表，不改既有表结构），更旧版本仍拒绝启动并要求显式重建。
 
 5m candle 已是独立的当前表结构：
 
@@ -107,7 +107,15 @@ estimated_notional_volume = volume * (high + low + close) / 3
 
 ### `optimization_runs` 相关表
 
-`optimization_runs`、`optimization_trials` 和 `optimization_sensitivity` 保存寻优任务、试验结果、缓存命中和逐轴敏感度。worker 不共享 `DatabaseSync` 句柄，结果由主线程落库。
+`optimization_runs`、`optimization_trials` 和 `optimization_sensitivity` 保存交易-only 与联合寻优任务、试验结果、缓存命中和逐轴敏感度。
+
+联合模式额外使用：
+
+- `optimization_research_candidates`：研究候选配置、廉价分/稳健分、配对摘要与淘汰原因；
+- `optimization_fold_results`：候选 × trial × fold 的验证指标；
+- `optimization_cost_scenarios`：0/2/5 bps 成本压力结果。
+
+worker 不共享 `DatabaseSync` 句柄，结果由主线程落库。服务重启时遗留 `running` 任务会被明确标记失败，不自动半截恢复。
 
 ## 8. 动态 Walk-Forward
 

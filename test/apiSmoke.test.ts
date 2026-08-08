@@ -95,3 +95,53 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     assert.equal(universes.status, 200);
   });
 });
+
+test('联合优化预算估算与 joint 请求校验', async () => {
+  await withServer(async (base, _services) => {
+    const estimate = await fetch(`${base}/api/optimization/estimate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'joint', preset: 'standard', validation: { innerFolds: 3, minValidFolds: 2 } }),
+    });
+    assert.equal(estimate.status, 200);
+    const est = await estimate.json() as { preset: string; estimatedBacktests: number; allowed: boolean };
+    assert.equal(est.preset, 'standard');
+    assert.ok(est.allowed);
+    assert.ok(est.estimatedBacktests > 0);
+
+    // joint 模式市场池不足 3 个合约时返回 400
+    const tooFew = await fetch(`${base}/api/optimization/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'joint', symbols: ['A', 'B'], backfill: false, startTime: 0, endTime: 24 * 60 * 60 * 1000 }),
+    });
+    assert.equal(tooFew.status, 400);
+
+    // 禁止 current_top50 默认回填（幸存者偏差）
+    const survivor = await fetch(`${base}/api/optimization/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'joint', marketUniverseMode: 'current_top50', backfill: false, startTime: 0, endTime: 24 * 60 * 60 * 1000 }),
+    });
+    assert.equal(survivor.status, 400);
+
+    // trade_only 模式仍要求至少两个合约的配对
+    const tradeOnlyEmpty = await fetch(`${base}/api/optimization/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'trade_only', pairs: [], backfill: false }),
+    });
+    assert.equal(tradeOnlyEmpty.status, 400);
+  });
+});
+
+test('不存在的联合优化运行返回 404', async () => {
+  await withServer(async (base) => {
+    const candidates = await fetch(`${base}/api/optimization/runs/does-not-exist/candidates`);
+    assert.equal(candidates.status, 404);
+    const folds = await fetch(`${base}/api/optimization/runs/does-not-exist/folds`);
+    assert.equal(folds.status, 404);
+    const cost = await fetch(`${base}/api/optimization/runs/does-not-exist/cost-scenarios`);
+    assert.equal(cost.status, 404);
+  });
+});

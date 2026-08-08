@@ -169,13 +169,37 @@ export class MarketHistoryRepository {
     const decisionDayStart = Math.floor(asOf / DAY_MS) * DAY_MS;
     const targetTimestamp = decisionDayStart - DAY_MS;
     if (targetTimestamp < 0) return [];
+    return this.dailyCandleNotionalOnDay(targetTimestamp, asOf, limit);
+  }
+
+  /** 指定 UTC 日起点的日 K 成交额排行（要求该日已在 asOf 前收盘）。 */
+  dailyCandleNotionalOnDay(dayTimestamp: number, asOf: number, limit = 50): Array<{ symbol: string; estimatedNotional: number; timestamp: number }> {
+    if (dayTimestamp < 0) return [];
     return this.database.db.prepare(`
       SELECT symbol, estimated_notional_volume AS estimatedNotional, timestamp
       FROM daily_candles
       WHERE timestamp = ? AND close_timestamp < ?
       ORDER BY estimatedNotional DESC, symbol ASC
       LIMIT ?
-    `).all(targetTimestamp, asOf, Math.max(1, Math.trunc(limit))) as unknown as Array<{ symbol: string; estimatedNotional: number; timestamp: number }>;
+    `).all(dayTimestamp, asOf, Math.max(1, Math.trunc(limit))) as unknown as Array<{ symbol: string; estimatedNotional: number; timestamp: number }>;
+  }
+
+  /**
+   * 最近一个在 asOf 前已收盘、且至少有 minSymbols 个合约的完整 UTC 日。
+   * 用于结束日落在「今天尚未收盘」时回退到最近可用市场池日。
+   */
+  latestCompleteDailyUniverseDay(asOf: number, minSymbols = 3): number | null {
+    const decisionDayStart = Math.floor(asOf / DAY_MS) * DAY_MS;
+    const row = this.database.db.prepare(`
+      SELECT timestamp, COUNT(*) AS n
+      FROM daily_candles
+      WHERE timestamp < ? AND close_timestamp < ?
+      GROUP BY timestamp
+      HAVING n >= ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `).get(decisionDayStart, asOf, Math.max(1, Math.trunc(minSymbols))) as { timestamp?: number } | undefined;
+    return typeof row?.timestamp === 'number' ? row.timestamp : null;
   }
 
   /** 只统计决策日前已经出现过完整日 K 的市场，避免未来上市市场污染覆盖率。 */

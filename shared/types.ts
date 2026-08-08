@@ -1125,3 +1125,166 @@ export interface BackfillRun {
   error: string | null;
   completedAt: number | null;
 }
+
+// ---------------------------------------------------------------------------
+// 研究与回测参数联合优化
+// ---------------------------------------------------------------------------
+
+export type ResearchConfigKey = keyof ResearchConfig;
+
+export interface ResearchOptimizationAxis {
+  key: ResearchConfigKey;
+  min: number;
+  max: number;
+  step: number;
+  integer?: boolean;
+  /** 离散允许值；设置后忽略 min/max/step。 */
+  candidates?: number[];
+}
+
+export type TradeOptimizationAxis = OptimizationAxis;
+
+export type JointOptimizationMode = 'trade_only' | 'joint';
+
+export type JointOptimizationStage =
+  | 'queued'
+  | 'validating'
+  | 'preparing_data'
+  | 'sampling_research'
+  | 'screening_research'
+  | 'optimizing_trades'
+  | 'stress_testing'
+  | 'sensitivity'
+  | 'final_holdout'
+  | 'persisting'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type JointBudgetPreset = 'quick' | 'standard' | 'deep';
+
+export interface JointOptimizationBudget {
+  preset: JointBudgetPreset;
+  maxResearchCandidates?: number;
+  shortlistedCandidates?: number;
+  tradeTrialsPerCandidate?: number;
+}
+
+export interface JointOptimizationValidation {
+  innerFolds: number;
+  finalTestRatio: number;
+  minValidFolds: number;
+  rollStepBars?: number;
+}
+
+export interface JointOptimizationRequest {
+  mode: JointOptimizationMode;
+  startTime: number;
+  endTime: number;
+  marketUniverseMode: MarketUniverseMode;
+  fallbackPolicy: MarketUniverseFallbackPolicy;
+  baseResearchConfig?: Partial<ResearchConfig>;
+  baseBacktestConfig?: Partial<PortfolioBacktestConfig>;
+  researchAxes?: ResearchOptimizationAxis[];
+  tradeAxes?: OptimizationAxis[];
+  validation?: Partial<JointOptimizationValidation>;
+  costScenariosBps?: number[];
+  budget?: JointOptimizationBudget;
+  seed?: number;
+  backfill?: boolean;
+  /** trade_only 模式使用固定配对。 */
+  pairs?: PairResearchResult[];
+  /** joint 模式的市场池符号。 */
+  symbols?: string[];
+}
+
+export interface JointOptimizationBudgetEstimate {
+  preset: JointBudgetPreset;
+  maxResearchCandidates: number;
+  shortlistedCandidates: number;
+  tradeTrialsPerCandidate: number;
+  innerFolds: number;
+  costScenarios: number;
+  estimatedBacktests: number;
+  allowed: boolean;
+  reason?: string;
+}
+
+export interface CostScenarioMetric {
+  slippageBps: number;
+  totalReturnPct: number;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+  tradeCount: number;
+  costShareOfGrossPnl: number | null;
+}
+
+export interface JointFoldMetric {
+  foldIndex: number;
+  researchCutoff: number;
+  validationStart: number;
+  validationEnd: number;
+  objective: number;
+  totalReturnPct: number;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+  tradeCount: number;
+}
+
+export interface JointOptimizationTrial {
+  index: number;
+  researchCandidateIndex: number;
+  params: Record<string, number>;
+  validation: TrialMetric;
+  foldMetrics: JointFoldMetric[];
+  durationMs: number;
+  cacheHit: boolean;
+}
+
+export type ResearchCandidateStatus = 'screened_out' | 'optimized' | 'failed' | 'invalid';
+
+export interface ResearchCandidateResult {
+  index: number;
+  researchConfig: ResearchConfig;
+  status: ResearchCandidateStatus;
+  eliminationReason?: string;
+  cheapScore: number | null;
+  robustScore: number | null;
+  selectedPairCount: number;
+  pairStability: number | null;
+  foldCount: number;
+  durationMs: number;
+  cacheHit?: boolean;
+}
+
+export type JointRecommendationStatus =
+  | 'recommended'
+  | 'watch'
+  | 'not_recommended'
+  | 'insufficient_data'
+  | 'failed';
+
+export interface JointOptimizationResult {
+  mode: JointOptimizationMode;
+  bestResearchConfig: ResearchConfig | null;
+  bestBacktestConfig: PortfolioBacktestConfig | null;
+  bestResearchCandidateIndex: number | null;
+  bestValidation: TrialMetric | null;
+  /** 独立最终测试窗结果；不参与任何选择或敏感度。 */
+  test: TrialMetric | null;
+  folds: JointFoldMetric[];
+  costScenarios: CostScenarioMetric[];
+  researchCandidates: ResearchCandidateResult[];
+  trials: JointOptimizationTrial[];
+  sensitivity: OptimizationSensitivity;
+  warnings: string[];
+  eliminatedReasons: string[];
+  recommendationStatus: JointRecommendationStatus;
+  datasetVersion: string | null;
+  dataCutoff: number | null;
+  researchStrategyVersion: string;
+  portfolioStrategyVersion: string;
+  trendConfigVersion: string;
+  seed: number;
+  completedAt: string;
+}

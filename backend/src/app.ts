@@ -75,6 +75,7 @@ export function createServices(): AppServices {
   const researchRuns = new ResearchRunTaskRepository(database);
   const backtestRuns = new BacktestRunTaskRepository(database);
   const optimizations = new OptimizationManager(new OptimizationRunRepository(database));
+  optimizations.resume();
   const backfills = new BackfillManager(new DataBackfillRepository(database), historyIngest);
   const pipelines = new PipelineManager(
     new PipelineRunRepository(database),
@@ -131,7 +132,7 @@ export function createApp(services: AppServices): Express {
   app.use('/api/backtest', createBacktestRouter(services.history, services.historyIngest, services.backtestRuns));
   app.use('/api/pipeline', createPipelineRouter(services.pipelines));
   app.use('/api/walk-forward-backtest', createWalkForwardRouter(services.walkForward));
-  app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.marketData));
+  app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.markets, services.marketData));
   app.use('/api/paper', createPaperRouter(services.paper, services.paperScheduler));
   app.use('/api', (_request, response) => {
     response.status(404).json({ detail: 'API 路径不存在' });

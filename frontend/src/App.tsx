@@ -127,6 +127,7 @@ export default function App(): ReactElement {
   const [walkTopPairs, setWalkTopPairs] = useState(5);
   const [walkUniverseMode, setWalkUniverseMode] = useState<MarketUniverseMode>('daily_candle_notional');
   const [walkFallbackPolicy, setWalkFallbackPolicy] = useState<MarketUniverseFallbackPolicy>('strict');
+  const [jointMode, setJointMode] = useState(false);
   const walkForwardActive = busy || walkForward?.status === 'queued' || walkForward?.status === 'running';
   const pipelineActive = pipeline?.status === 'queued' || pipeline?.status === 'running';
 
@@ -273,6 +274,35 @@ export default function App(): ReactElement {
     finally { setBusy(false); }
   };
 
+  const applyJointAsync = async (research: Partial<ResearchConfig>, backtest: PortfolioBacktestConfig, doWalkForward: boolean) => {
+    setResearchConfig(research);
+    setBacktestConfig(backtest);
+    if (!doWalkForward) return;
+    setJointMode(false);
+    // setState 异步：walk-forward 请求必须显式携带刚应用的配置，不能依赖闭包里的旧 state。
+    if (walkForwardActive) return;
+    const startTime = parseUtcDateInput(walkStartDate);
+    const endDateStart = parseUtcDateInput(walkEndDate);
+    const endTime = Number.isFinite(endDateStart) ? endDateStart + DAY_MS : Number.NaN;
+    if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) { setError('请选择有效的 UTC 回测日期区间'); return; }
+    setView('backtest'); setError(null); setBusy(true); setBacktest(null); setWalkForward(null);
+    const request: WalkForwardBacktestRequest = {
+      startTime, endTime, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: walkTopPairs,
+      marketUniverseMode: walkUniverseMode, fallbackPolicy: walkFallbackPolicy,
+      researchConfig: research, rollingOptions: { folds: 3, trend: true }, backtestConfig: backtest, backfill: true,
+    };
+    try {
+      const created = await createWalkForwardRun(request);
+      localStorage.setItem(WALK_FORWARD_RUN_STORAGE_KEY, created.id);
+      const initial = await fetchWalkForwardRun(created.id);
+      applyWalkForward(initial);
+      const final = await waitForWalkForward(created.id, applyWalkForward);
+      applyWalkForward(final);
+      if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `walk-forward ${final.status}`);
+      localStorage.removeItem(WALK_FORWARD_RUN_STORAGE_KEY);
+    } catch (caught) { setError(errorMessage(caught)); }
+    finally { setBusy(false); }
+  };
   const stopWalkForward = async () => {
     if (!walkForward || !walkForwardActive) return;
     const runId = walkForward.id;
@@ -307,7 +337,12 @@ export default function App(): ReactElement {
 
   const renderHeader = () => {
     if (view === 'markets' || view === 'research') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><div className="flex items-center justify-end gap-4 min-w-0 max-[820px]:gap-2.5">{markets && <><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Layers3 size={13} className="text-muted-soft" /> UNIVERSE <b className="text-ink font-semibold">{markets.universeCount}</b></span><span className="inline-flex items-center gap-1.5 text-primary font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><ShieldCheck size={13} /> TOP VOLUME <b className="font-semibold">{markets.eligibleCount}</b></span><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap max-[820px]:hidden"><ArrowUpRight size={13} className="text-muted-soft" /> TOP 50 NOTIONAL <b className="text-ink font-semibold">{money(markets.rankings.reduce((sum, row) => sum + row.dayNtlVlm, 0), 1, true)}</b></span></>}</div><button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active disabled:opacity-45" onClick={() => void startPipeline()} disabled={!markets || busy}><Zap size={15} /> {busy ? pipelineButtonLabel : 'RUN PIPELINE'}</button></div>;
-    if (view === 'backtest') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><BarChart3 size={13} className="text-muted-soft" /> DAILY WALK-FORWARD <b className="text-ink font-semibold">{walkForward ? `${Math.round(walkForward.progress * 100)}%` : 'READY'}</b></span><button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono tracking-wider cursor-pointer rounded-lg hover:bg-primary-active disabled:opacity-45" onClick={() => void startWalkForward()} disabled={walkForwardActive}><Zap size={15} /> {walkForwardActive ? `RUNNING ${Math.round((walkForward?.progress ?? 0) * 100)}%` : 'START DAILY BACKTEST'}</button></div>;
+    if (view === 'backtest') return <div className="flex items-center justify-end gap-3 min-w-0 ml-auto pl-5 border-l border-hairline max-[820px]:gap-2">
+      <div className="segmented shrink-0" role="tablist" aria-label="回测模式">
+        <button type="button" role="tab" aria-selected={!jointMode} className={!jointMode ? 'selected' : ''} onClick={() => setJointMode(false)}>组合回测</button>
+        <button type="button" role="tab" aria-selected={jointMode} className={jointMode ? 'selected' : ''} onClick={() => setJointMode(true)}>联合优化</button>
+      </div>
+    </div>;
     if (view === 'paper') { const account = paper?.account ?? null; return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Play size={13} className="text-muted-soft" /> SCHEDULER <b className="text-ink font-semibold">{paper?.schedulerEnabled ? 'ON' : 'OFF'}</b></span>{account ? <button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleEvaluatePaper()} disabled={busy}><Play size={15} /> {busy ? 'EVALUATING…' : 'RUN EVALUATION'}</button> : <label className="inline-flex items-center gap-1 px-2 border border-hairline bg-surface-card text-muted text-[11px] font-mono rounded-lg"><span>$</span><input type="number" min={1000} step={1000} value={paperCapital} onChange={(event) => setPaperCapital(Number(event.target.value))} className="w-20 border-0 outline-0 bg-transparent text-ink text-[11px] font-mono" /><button className="inline-flex items-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleCreatePaperAccount(paperCapital)} disabled={busy}><Wallet size={15} /> CREATE ACCOUNT</button></label>}</div>; }
     return null;
   };
@@ -328,7 +363,7 @@ export default function App(): ReactElement {
 
   const renderView = () => {
     if (view === 'markets') return <MarketsPage snapshot={markets} selected={selectedMarket?.symbol ?? null} onSelect={setSelectedMarket} onClearSelection={() => setSelectedMarket(null)} />;
-    if (view === 'backtest') return <BacktestPage result={backtest} run={walkForward} config={backtestConfig} researchConfig={researchConfig} onConfigChange={setBacktestConfig} onResearchConfigChange={setResearchConfig} startDate={walkStartDate} endDate={walkEndDate} topPairsPerDay={walkTopPairs} marketUniverseMode={walkUniverseMode} fallbackPolicy={walkFallbackPolicy} onStart={startWalkForward} onCancel={() => void stopWalkForward()} onStartDateChange={setWalkStartDate} onEndDateChange={setWalkEndDate} onTopPairsChange={setWalkTopPairs} onUniverseModeChange={setWalkUniverseMode} onFallbackPolicyChange={setWalkFallbackPolicy} busy={walkForwardActive} />;
+    if (view === 'backtest') return <BacktestPage result={backtest} run={walkForward} config={backtestConfig} researchConfig={researchConfig} onConfigChange={setBacktestConfig} onResearchConfigChange={setResearchConfig} startDate={walkStartDate} endDate={walkEndDate} topPairsPerDay={walkTopPairs} marketUniverseMode={walkUniverseMode} fallbackPolicy={walkFallbackPolicy} onStart={startWalkForward} onCancel={() => void stopWalkForward()} onStartDateChange={setWalkStartDate} onEndDateChange={setWalkEndDate} onTopPairsChange={setWalkTopPairs} onUniverseModeChange={setWalkUniverseMode} onFallbackPolicyChange={setWalkFallbackPolicy} busy={walkForwardActive} jointMode={jointMode} onJointApply={(r, b) => void applyJointAsync(r, b, false)} onJointApplyAndWalkForward={(r, b) => void applyJointAsync(r, b, true)} />;
     if (view === 'paper') return <PaperPage snapshot={paper} lastRun={lastPaperRun} busy={busy} onCreate={(capital) => void handleCreatePaperAccount(capital)} onEvaluate={() => void handleEvaluatePaper()} onClosePosition={(key) => void handleClosePaperPosition(key)} />;
     return renderResearch();
   };

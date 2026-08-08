@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -299,6 +299,50 @@ export const SCHEMA_SQL = `
     recommended_min REAL,
     recommended_max REAL,
     PRIMARY KEY (run_id, axis_key)
+  );
+
+CREATE TABLE IF NOT EXISTS optimization_research_candidates (
+    run_id TEXT NOT NULL REFERENCES optimization_runs(id) ON DELETE CASCADE,
+    candidate_index INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    research_config_json TEXT NOT NULL,
+    robust_score REAL,
+    cheap_score REAL,
+    elimination_reason TEXT,
+    selected_pair_count INTEGER,
+    pair_stability REAL,
+    fold_count INTEGER,
+    duration_ms INTEGER,
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, candidate_index)
+  );
+
+  CREATE TABLE IF NOT EXISTS optimization_fold_results (
+    run_id TEXT NOT NULL REFERENCES optimization_runs(id) ON DELETE CASCADE,
+    candidate_index INTEGER NOT NULL,
+    trial_index INTEGER NOT NULL,
+    fold_index INTEGER NOT NULL,
+    research_cutoff INTEGER NOT NULL,
+    validation_start INTEGER NOT NULL,
+    validation_end INTEGER NOT NULL,
+    objective REAL NOT NULL,
+    total_return_pct REAL NOT NULL,
+    sharpe REAL,
+    max_drawdown_pct REAL NOT NULL,
+    trade_count INTEGER NOT NULL,
+    PRIMARY KEY (run_id, candidate_index, trial_index, fold_index)
+  );
+
+  CREATE TABLE IF NOT EXISTS optimization_cost_scenarios (
+    run_id TEXT NOT NULL REFERENCES optimization_runs(id) ON DELETE CASCADE,
+    candidate_index INTEGER NOT NULL,
+    slippage_bps INTEGER NOT NULL,
+    total_return_pct REAL NOT NULL,
+    sharpe REAL,
+    max_drawdown_pct REAL NOT NULL,
+    trade_count INTEGER NOT NULL,
+    cost_share_of_gross_pnl REAL,
+    PRIMARY KEY (run_id, candidate_index, slippage_bps)
   );
 
   CREATE TABLE IF NOT EXISTS data_backfill_runs (

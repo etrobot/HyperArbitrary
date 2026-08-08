@@ -4,6 +4,7 @@ import type { MarketUniverseFallbackPolicy, MarketUniverseMode, PortfolioBacktes
 import { BARS_PER_DAY, BARS_PER_HOUR, DEFAULT_LOOKBACK_BARS, DEFAULT_MAX_LAG_BARS } from '../../../../shared/constants';
 import { BacktestCharts } from './BacktestCharts';
 import { BacktestControls } from './BacktestControls';
+import { JointOptimizationWorkbench } from './JointOptimizationWorkbench';
 
 interface Props {
   result: WalkForwardBacktestResult | null;
@@ -25,6 +26,10 @@ interface Props {
   onUniverseModeChange: (value: MarketUniverseMode) => void;
   onFallbackPolicyChange: (value: MarketUniverseFallbackPolicy) => void;
   busy: boolean;
+  /** 联合参数优化视图（由 header tab 切换） */
+  jointMode: boolean;
+  onJointApply: (research: Partial<ResearchConfig>, backtest: PortfolioBacktestConfig) => void;
+  onJointApplyAndWalkForward: (research: Partial<ResearchConfig>, backtest: PortfolioBacktestConfig) => void;
 }
 
 const RUN_STATUS_LABELS: Record<string, string> = {
@@ -82,6 +87,25 @@ export function BacktestPage(props: Props) {
   const maxLagHours = Number(((props.researchConfig.maxLagBars ?? DEFAULT_MAX_LAG_BARS) / BARS_PER_HOUR).toFixed(1));
   const fdrPercent = Number(((props.researchConfig.fdrQ ?? 0.1) * 100).toFixed(1));
   const warningText = result?.warnings.join(' · ') ?? '';
+
+  if (props.jointMode) {
+    return <div className="backtest-page">
+      <JointOptimizationWorkbench
+        researchConfig={props.researchConfig}
+        backtestConfig={config}
+        marketUniverseMode={props.marketUniverseMode}
+        fallbackPolicy={props.fallbackPolicy}
+        startDate={props.startDate}
+        endDate={props.endDate}
+        onStartDateChange={props.onStartDateChange}
+        onEndDateChange={props.onEndDateChange}
+        onUniverseModeChange={props.onUniverseModeChange}
+        onFallbackPolicyChange={props.onFallbackPolicyChange}
+        onApply={props.onJointApply}
+        onApplyAndWalkForward={props.onJointApplyAndWalkForward}
+      />
+    </div>;
+  }
 
   return <div className="backtest-page">
     <div className="backtest-terminal-shell">

@@ -123,7 +123,17 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 
 因此“无交易”必须能区分为市场数据不足、pair axis 不足、信号未触发、成本地板、仓位限制或保证金不足，不能笼统解释为“没有 Lead-Lag 数据”。
 
-## 9. 风险与版本
+## 9. 研究与回测参数联合优化
+
+回测页支持 `joint` 模式：外层搜索研究参数，每折只用 cutoff 前数据重新发现配对，内层在固定研究结果上搜索交易参数。推荐依据是滚动验证的稳健目标、成本压力与敏感度，最终测试窗只评估一次且不参与选择。
+
+- 默认市场池为 as-of `daily_candle_notional`；禁止用当前 Top 50 静默回填。
+- 预算档位 `quick / standard / deep` 限制研究候选与交易 trials，超出服务端上限直接拒绝。
+- 目标函数权重版本化为 `joint-objective-v1`，不在前端自由搜索。
+- 任务可取消、有 wall-clock 超时；服务重启后遗留 running 明确失败。
+- 应用最优参数后可单独启动 walk-forward 复核，不自动同步 Paper Trading。
+
+## 10. 风险与版本
 
 - Lead-Lag 是历史统计关系，不代表因果关系。
 - 当前快照固定回溯仍有幸存者偏差；动态 as-of 市场池降低但不能完全消除历史数据缺失偏差。
@@ -135,3 +145,4 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 - `lead-lag-research-v8-5m-daily-rolling-score`
 - `lead-lag-portfolio-v11-5m-daily-score-topk`
 - `trend-5m-v2`
+- `joint-objective-v1` / 结果缓存命名空间 `hyperarbitrary.v16`

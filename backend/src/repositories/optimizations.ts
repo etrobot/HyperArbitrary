@@ -4,9 +4,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import type {
+  CostScenarioMetric,
+  JointFoldMetric,
   OptimizationResult,
   OptimizationSensitivity,
   OptimizationTrial,
+  ResearchCandidateResult,
+  ResearchConfig,
 } from '../../../shared/types.js';
 import type { DatabaseClient } from '../db/client.js';
 
@@ -57,6 +61,33 @@ export class OptimizationRunRepository {
 
   updateProgress(id: string, progress: number): void {
     this.database.db.prepare("UPDATE optimization_runs SET progress = ? WHERE id = ? AND status = 'running'").run(progress, id);
+  }
+
+  updateStageForRunning(id: string, stage: string): void {
+    this.database.db.prepare("UPDATE optimization_runs SET stage = ? WHERE id = ? AND status = 'running'").run(stage, id);
+  }
+
+  bindCacheMeta(id: string, meta: { cacheKey: string; datasetVersion?: string | null }): void {
+    this.database.db.prepare(`
+      UPDATE optimization_runs
+      SET cache_key = ?, dataset_version = COALESCE(?, dataset_version)
+      WHERE id = ? AND status = 'running'
+    `).run(meta.cacheKey, meta.datasetVersion ?? null, id);
+  }
+
+  /** 服务重启后把遗留 running 标为 failed，避免永久孤儿任务。 */
+  failOrphanRunning(reason: string): number {
+    const result = this.database.db.prepare(`
+      UPDATE optimization_runs
+      SET status = 'failed', stage = 'failed', error = ?, completed_at = ?
+      WHERE status = 'running'
+    `).run(reason, Date.now());
+    return Number(result.changes ?? 0);
+  }
+
+  listRunningIds(): string[] {
+    const rows = this.database.db.prepare("SELECT id FROM optimization_runs WHERE status = 'running'").all() as Array<{ id: string }>;
+    return rows.map((row) => row.id);
   }
 
   getById(id: string): { id: string; createdAt: number; status: OptimizationStatus; progress: number; strategyVersion: string | null; datasetVersion: string | null; dataCutoff: number | null; cacheKey: string | null; stage: string | null; config: unknown; result: OptimizationResult | null; error: string | null } | null {
@@ -133,4 +164,95 @@ export class OptimizationRunRepository {
       }
     });
   }
+  /** 读取 run 的原始 result_json（不绑定具体类型），供联合模式与 API 使用。 */
+  getResultJson(runId: string): unknown {
+    const row = this.database.db.prepare('SELECT result_json FROM optimization_runs WHERE id = ?').get(runId) as { result_json: string | null } | undefined;
+    if (!row?.result_json) return null;
+    try { return JSON.parse(row.result_json); } catch { return null; }
+  }
+
+  saveResearchCandidates(runId: string, candidates: Array<{ index: number; researchConfig: ResearchConfig; status: string; eliminationReason?: string; cheapScore: number | null; robustScore: number | null; selectedPairCount: number; pairStability: number | null; foldCount: number; durationMs: number; cacheHit?: boolean }>): void {
+    const statement = this.database.db.prepare(`
+      INSERT OR REPLACE INTO optimization_research_candidates
+        (run_id, candidate_index, status, research_config_json, robust_score, cheap_score, elimination_reason, selected_pair_count, pair_stability, fold_count, duration_ms, cache_hit)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.database.transaction(() => {
+      for (const c of candidates) {
+        statement.run(runId, c.index, c.status, JSON.stringify(c.researchConfig), c.robustScore, c.cheapScore, c.eliminationReason ?? null, c.selectedPairCount, c.pairStability, c.foldCount, c.durationMs, c.cacheHit ? 1 : 0);
+      }
+    });
+  }
+
+  saveJointFolds(runId: string, candidateIndex: number, trialIndex: number, folds: JointFoldMetric[]): void {
+    const statement = this.database.db.prepare(`
+      INSERT OR REPLACE INTO optimization_fold_results
+        (run_id, candidate_index, trial_index, fold_index, research_cutoff, validation_start, validation_end, objective, total_return_pct, sharpe, max_drawdown_pct, trade_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.database.transaction(() => {
+      for (const f of folds) {
+        statement.run(runId, candidateIndex, trialIndex, f.foldIndex, f.researchCutoff, f.validationStart, f.validationEnd, f.objective, f.totalReturnPct, f.sharpe, f.maxDrawdownPct, f.tradeCount);
+      }
+    });
+  }
+
+  saveJointCostScenarios(runId: string, candidateIndex: number, scenarios: Array<{ slippageBps: number; totalReturnPct: number; sharpe: number | null; maxDrawdownPct: number; tradeCount: number; costShareOfGrossPnl: number | null }>): void {
+    const statement = this.database.db.prepare(`
+      INSERT OR REPLACE INTO optimization_cost_scenarios
+        (run_id, candidate_index, slippage_bps, total_return_pct, sharpe, max_drawdown_pct, trade_count, cost_share_of_gross_pnl)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.database.transaction(() => {
+      for (const s of scenarios) statement.run(runId, candidateIndex, s.slippageBps, s.totalReturnPct, s.sharpe, s.maxDrawdownPct, s.tradeCount, s.costShareOfGrossPnl);
+    });
+  }
+
+  listResearchCandidates(runId: string): Array<{ index: number; researchConfig: ResearchConfig; status: string; eliminationReason: string | null; cheapScore: number | null; robustScore: number | null; selectedPairCount: number | null; pairStability: number | null; foldCount: number | null; durationMs: number; cacheHit: boolean }> {
+    const rows = this.database.db.prepare('SELECT * FROM optimization_research_candidates WHERE run_id = ? ORDER BY candidate_index ASC').all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      index: r.candidate_index as number,
+      researchConfig: JSON.parse(r.research_config_json as string) as ResearchConfig,
+      status: r.status as string,
+      eliminationReason: r.elimination_reason as string | null,
+      cheapScore: r.cheap_score as number | null,
+      robustScore: r.robust_score as number | null,
+      selectedPairCount: r.selected_pair_count as number | null,
+      pairStability: r.pair_stability as number | null,
+      foldCount: r.fold_count as number | null,
+      durationMs: r.duration_ms as number,
+      cacheHit: (r.cache_hit as number) === 1,
+    }));
+  }
+
+  listJointFolds(runId: string): Array<{ candidateIndex: number; trialIndex: number; foldIndex: number; researchCutoff: number; validationStart: number; validationEnd: number; objective: number; totalReturnPct: number; sharpe: number | null; maxDrawdownPct: number; tradeCount: number }> {
+    const rows = this.database.db.prepare('SELECT * FROM optimization_fold_results WHERE run_id = ? ORDER BY candidate_index ASC, trial_index ASC, fold_index ASC').all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      candidateIndex: r.candidate_index as number,
+      trialIndex: r.trial_index as number,
+      foldIndex: r.fold_index as number,
+      researchCutoff: r.research_cutoff as number,
+      validationStart: r.validation_start as number,
+      validationEnd: r.validation_end as number,
+      objective: r.objective as number,
+      totalReturnPct: r.total_return_pct as number,
+      sharpe: r.sharpe as number | null,
+      maxDrawdownPct: r.max_drawdown_pct as number,
+      tradeCount: r.trade_count as number,
+    }));
+  }
+
+  listJointCostScenarios(runId: string): Array<{ candidateIndex: number; slippageBps: number; totalReturnPct: number; sharpe: number | null; maxDrawdownPct: number; tradeCount: number; costShareOfGrossPnl: number | null }> {
+    const rows = this.database.db.prepare('SELECT * FROM optimization_cost_scenarios WHERE run_id = ? ORDER BY candidate_index ASC, slippage_bps ASC').all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      candidateIndex: r.candidate_index as number,
+      slippageBps: r.slippage_bps as number,
+      totalReturnPct: r.total_return_pct as number,
+      sharpe: r.sharpe as number | null,
+      maxDrawdownPct: r.max_drawdown_pct as number,
+      tradeCount: r.trade_count as number,
+      costShareOfGrossPnl: r.cost_share_of_gross_pnl as number | null,
+    }));
+  }
+
 }
