@@ -1,5 +1,13 @@
 import type { AssetContext, MarketMetadata } from '../../../shared/types.js';
-import { BAR_MS, CANDLE_PAGE_LIMIT, HYPERLIQUID_CANDLE_INTERVAL, HYPERLIQUID_REQUEST_TIMEOUT_MS, HOUR_MS } from '../../../shared/constants.js';
+import {
+  BAR_MS,
+  HYPERLIQUID_CANDLE_HISTORY_BARS,
+  DAY_MS,
+  HYPERLIQUID_CANDLE_INTERVAL,
+  HYPERLIQUID_DAILY_CANDLE_INTERVAL,
+  HYPERLIQUID_REQUEST_TIMEOUT_MS,
+  HOUR_MS,
+} from '../../../shared/constants.js';
 
 const INFO_RATE_LIMIT_WEIGHT = 1_200;
 const INFO_RATE_LIMIT_REFILL_PER_MS = INFO_RATE_LIMIT_WEIGHT / 60_000;
@@ -24,7 +32,11 @@ function requestedRows(body: Record<string, unknown>, intervalMs: number): numbe
  * 这里按一页可能返回的最大条数预留权重，避免并发分页把 IP 限额打满。
  */
 function estimatedInfoWeight(body: Record<string, unknown>): number {
-  if (body.type === 'candleSnapshot') return 20 + Math.ceil(Math.min(requestedRows(body, BAR_MS), CANDLE_PAGE_LIMIT) / 60);
+  if (body.type === 'candleSnapshot') {
+    const request = body.req as Record<string, unknown> | undefined;
+    const intervalMs = request?.interval === HYPERLIQUID_DAILY_CANDLE_INTERVAL ? DAY_MS : BAR_MS;
+    return 20 + Math.ceil(Math.min(requestedRows(body, intervalMs), HYPERLIQUID_CANDLE_HISTORY_BARS) / 60);
+  }
   if (body.type === 'fundingHistory') return 20 + Math.ceil(Math.min(requestedRows(body, HOUR_MS), FUNDING_PAGE_LIMIT) / 20);
   return 20;
 }
@@ -217,10 +229,15 @@ export class HyperliquidClient {
     };
   }
 
-  async candleSnapshot(symbol: string, startTime: number, endTime: number): Promise<unknown[]> {
+  async candleSnapshot(
+    symbol: string,
+    startTime: number,
+    endTime: number,
+    interval: typeof HYPERLIQUID_CANDLE_INTERVAL | typeof HYPERLIQUID_DAILY_CANDLE_INTERVAL = HYPERLIQUID_CANDLE_INTERVAL,
+  ): Promise<unknown[]> {
     const result = await this.info<unknown>({
       type: 'candleSnapshot',
-      req: { coin: symbol, interval: HYPERLIQUID_CANDLE_INTERVAL, startTime, endTime },
+      req: { coin: symbol, interval, startTime, endTime },
     });
     if (!Array.isArray(result)) throw new Error(`Hyperliquid candleSnapshot 返回格式无效：${symbol}`);
     return result;

@@ -18,7 +18,6 @@ export interface BackfillJob {
   endTime: number;
   symbols: string[];
   minimumBars?: number;
-  ignorePreListingHistory?: boolean;
   pipelineRunId?: string;
   onSymbolCompleted?: (result: BackfillSymbolResult, durationMs: number) => void;
 }
@@ -65,6 +64,7 @@ export class BackfillManager {
     const { symbols } = job;
     const results: Array<BackfillSymbolResult | undefined> = new Array(symbols.length);
     let candlesSaved = 0;
+    let dailyCandlesSaved = 0;
     let fundingSaved = 0;
 
     const flush = (): void => {
@@ -76,12 +76,13 @@ export class BackfillManager {
         completed: completedResults.length,
         failed,
         candlesSaved,
+        dailyCandlesSaved,
         fundingSaved,
         days: job.days,
         startTime: job.startTime,
         endTime: job.endTime,
         // 序列化时给全长度占位，前端按 requested 展示
-        results: results.map((r) => r ?? { symbol: '', candles: 0, funding: 0 }),
+        results: results.map((r) => r ?? { symbol: '', candles: 0, dailyCandles: 0, funding: 0 }),
       };
       this.repository.update(runId, { progress: done / symbols.length, result: summary });
     };
@@ -95,7 +96,7 @@ export class BackfillManager {
         if (index >= symbols.length) return;
         const symbol = symbols[index];
         if (symbol === undefined) return;
-        const entry: BackfillSymbolResult = { symbol, candles: 0, funding: 0 };
+        const entry: BackfillSymbolResult = { symbol, candles: 0, dailyCandles: 0, funding: 0 };
         results[index] = entry;
         const started = performance.now();
         try {
@@ -103,13 +104,15 @@ export class BackfillManager {
             startTime: job.startTime,
             endTime: job.endTime,
             minimumBars: job.minimumBars,
-            ignorePreListingHistory: job.ignorePreListingHistory,
+            includeDailyCandles: true,
           });
           const row = summary.results[0];
           entry.candles = row?.candles ?? 0;
+          entry.dailyCandles = row?.dailyCandles ?? 0;
           entry.funding = row?.funding ?? 0;
           if (row?.error) entry.error = row.error;
           candlesSaved += entry.candles;
+          dailyCandlesSaved += entry.dailyCandles;
           fundingSaved += entry.funding;
         } catch (error) {
           entry.error = error instanceof Error ? error.message : String(error);
@@ -127,6 +130,7 @@ export class BackfillManager {
           startTime: job.startTime,
           endTime: job.endTime,
           savedBars: entry.candles,
+          savedDailyBars: entry.dailyCandles,
           durationMs,
           error: entry.error,
         });

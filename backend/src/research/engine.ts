@@ -62,15 +62,14 @@ export const DEFAULT_RESEARCH_CONFIG: ResearchConfig = {
 };
 
 /**
- * Number of 5m bars needed to build the requested rolling context. A single
- * fold uses the ordinary lookback window; additional folds need one rolling
- * step each plus one extra step so the earliest fold still has a valid
- * training segment.
+ * Number of 5m bars needed to build the requested rolling context. The latest
+ * fold uses the ordinary lookback window; each earlier fold ends one rolling
+ * step sooner, so N folds need exactly N-1 additional steps.
  */
 export function rollingContextBars(config: Pick<ResearchConfig, 'lookbackBars'>, options?: Pick<RollingResearchOptions, 'folds' | 'rollStepBars'>): number {
   const folds = Math.max(1, Math.trunc(options?.folds ?? DEFAULT_ROLLING_FOLDS));
   const rollStepBars = Math.max(1, Math.trunc(options?.rollStepBars ?? DEFAULT_ROLL_STEP_BARS));
-  return config.lookbackBars + (folds > 1 ? folds * rollStepBars : 0);
+  return config.lookbackBars + (folds - 1) * rollStepBars;
 }
 
 function mean(values: number[]): number {

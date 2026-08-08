@@ -7,7 +7,7 @@ import type { HistoryIngestService, MarketHistoryRepository } from '../services/
 import type { MarketDataService } from '../services/marketData.js';
 import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
-import { PORTFOLIO_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { DEFAULT_BACKFILL_DAYS, PORTFOLIO_STRATEGY_VERSION, RESULT_CACHE_NAMESPACE, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 import { requiredBacktestBars } from '../backtest/requirements.js';
 
@@ -28,7 +28,7 @@ export function createOptimizationRouter(
       if (symbols.size < 2) return response.status(400).json({ detail: '寻优至少需要两个合约的配对' });
       const symbolList = [...symbols];
       const endTime = typeof body?.endTime === 'number' ? body.endTime : Date.now();
-      const startTime = typeof body?.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
+      const startTime = typeof body?.startTime === 'number' ? body.startTime : endTime - DEFAULT_BACKFILL_DAYS * 24 * 60 * 60 * 1000;
       const requiredBars = requiredBacktestBars(pairs);
       if (body?.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
       const bars = history.candles(symbolList, startTime, endTime);
@@ -49,9 +49,11 @@ export function createOptimizationRouter(
       const baseConfig = { ...DEFAULT_PORTFOLIO_CONFIG, ...((body?.baseConfig as Partial<PortfolioBacktestConfig> | undefined) ?? {}) };
       const axes = (Array.isArray(body?.axes) ? body.axes as OptimizationAxis[] : DEFAULT_SEARCH_AXES).filter((a) => AXIS_KEYS.has(a.key));
       const options = (body?.options ?? {}) as object;
-      const strategyVersion = typeof body?.strategyVersion === 'string' ? body.strategyVersion : PORTFOLIO_STRATEGY_VERSION;
+      // Only the current optimizer/backtest semantics are exposed.  A caller
+      // cannot opt back into an obsolete cache namespace during development.
+      const strategyVersion = PORTFOLIO_STRATEGY_VERSION;
       const datasetVersion = coverage.datasetVersion ?? (typeof body?.datasetVersion === 'string' ? body.datasetVersion : null);
-      const cacheKey = JSON.stringify({ operation: 'optimization', userKey: typeof body?.cacheKey === 'string' ? body.cacheKey : null, pairs: pairs.map((pair) => pair.pairId).sort(), symbols: [...symbolList].sort(), baseConfig, axes, options, strategyVersion, datasetVersion, dataCutoff: endTime, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
+      const cacheKey = JSON.stringify({ cacheNamespace: RESULT_CACHE_NAMESPACE, operation: 'optimization', userKey: typeof body?.cacheKey === 'string' ? body.cacheKey : null, pairs: pairs.map((pair) => pair.pairId).sort(), symbols: [...symbolList].sort(), baseConfig, axes, options, strategyVersion, datasetVersion, dataCutoff: endTime, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
       const runId = await manager.run({
         pairs,
         series,

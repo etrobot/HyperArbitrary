@@ -11,7 +11,7 @@ import type {
   ResearchConfig,
   RollingResearchResult,
 } from '../../../shared/types.js';
-import { PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION, HOUR_MS } from '../../../shared/constants.js';
+import { DEFAULT_BACKFILL_DAYS, PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION, HOUR_MS } from '../../../shared/constants.js';
 import { DEFAULT_RESEARCH_CONFIG, type ResearchSeries, type RollingResearchOptions } from '../research/engine.js';
 import { requiredResearchBars } from '../research/requirements.js';
 import { computeCoverage, inspectCandleReadiness } from './dataCoverage.js';
@@ -74,14 +74,27 @@ export class PipelineManager {
     const endTime = typeof request.endTime === 'number' && Number.isFinite(request.endTime) && request.endTime > 0
       ? request.endTime
       : Date.now();
-    const id = this.repository.create(request, endTime);
+    const id = this.repository.create({
+      ...request,
+      // A pipeline is persisted and may be resumed after a restart.  Pin its
+      // child tasks to the current engine namespace so old results cannot be
+      // silently reused.
+      rollingOptions: { ...(request.rollingOptions ?? {}), strategyVersion: RESEARCH_STRATEGY_VERSION },
+    }, endTime);
     this.enqueue(id);
     structuredLog({ level: 'info', module: 'pipelineManager', stage: 'pipeline_created', operation: 'pipeline', pipelineRunId: id, dataCutoff: endTime });
     return id;
   }
 
   resume(): void {
-    for (const run of this.repository.listActive()) this.enqueue(run.id);
+    for (const run of this.repository.listActive()) {
+      const requestedVersion = run.request?.rollingOptions?.strategyVersion;
+      if (requestedVersion !== RESEARCH_STRATEGY_VERSION) {
+        this.repository.update(run.id, { status: 'failed', error: '旧 pipeline 结果已废弃，请重新运行当前版本' });
+        continue;
+      }
+      this.enqueue(run.id);
+    }
   }
 
   get(id: string): PipelineRunView | null {
@@ -93,6 +106,8 @@ export class PipelineManager {
     if (run?.result && (
       run.result.research.strategyVersion !== RESEARCH_STRATEGY_VERSION
       || (run.result.portfolioBacktest && run.result.portfolioBacktest.strategyVersion !== PORTFOLIO_STRATEGY_VERSION)
+      || run.result.research.featureEngineVersion !== FEATURE_ENGINE_VERSION
+      || (run.result.portfolioBacktest && run.result.portfolioBacktest.featureEngineVersion !== BACKTEST_FEATURE_ENGINE_VERSION)
     )) return null;
     return run;
   }
@@ -147,7 +162,7 @@ export class PipelineManager {
       let run = this.assertActive(id, controller.signal);
       const request = run.request ?? {};
       const endTime = run.endTime;
-      const days = typeof request.days === 'number' && request.days > 0 ? Math.trunc(request.days) : 210;
+      const days = typeof request.days === 'number' && request.days > 0 ? Math.trunc(request.days) : DEFAULT_BACKFILL_DAYS;
       const startTime = endTime - days * 24 * HOUR_MS;
       const config: ResearchConfig = { ...DEFAULT_RESEARCH_CONFIG, ...(request.researchConfig ?? {}) };
       const options: RollingResearchOptions = { ...(request.rollingOptions ?? {}) };
@@ -182,11 +197,11 @@ export class PipelineManager {
         this.update(id, { stage: 'backfill', progress: 0.18 });
         const existingBackfill = backfillRunId ? this.backfills.get(backfillRunId) : null;
         if (!existingBackfill || !isTerminalBackfill(existingBackfill.status)) {
-          // 未完成的旧回补在进程重启后没有活跃 worker，创建一个新的可恢复子任务；
+          // 进程重启后未完成任务没有活跃 worker，创建新的可恢复子任务；
           // 已完成的子任务则绝不重复创建。
           backfillRunId = this.backfills.run({
             days, startTime, endTime, symbols: missing, minimumBars: requiredBars,
-            ignorePreListingHistory: true, pipelineRunId: id,
+            pipelineRunId: id,
             onSymbolCompleted: (result) => {
               structuredLog({ level: result.error ? 'warn' : 'info', module: 'pipelineManager', stage: 'backfill_symbol_completed', operation: 'pipeline', pipelineRunId: id, backfillRunId, symbol: result.symbol, savedBars: result.candles, error: result.error });
             },
@@ -245,21 +260,29 @@ export class PipelineManager {
       this.update(id, { stage: 'research', progress: 0.36, warnings });
       let researchRunId = run.researchRunId;
       const existingResearch = researchRunId ? this.researchRuns.getById(researchRunId) : null;
+      const expectedResearchVersion = RESEARCH_STRATEGY_VERSION;
+      const existingResearchResult = existingResearch?.result as RollingResearchResult | null | undefined;
+      const reusableResearch = existingResearch?.status === 'completed'
+        && !!existingResearchResult
+        && existingResearch.strategyVersion === expectedResearchVersion
+        && (existingResearch.datasetVersion ?? null) === (coverage.datasetVersion ?? null)
+        && existingResearch.dataCutoff === endTime
+        && existingResearchResult.strategyVersion === expectedResearchVersion;
       let researchResult: RollingResearchResult;
-      if (existingResearch?.status === 'completed' && existingResearch.result) {
-        researchResult = existingResearch.result as RollingResearchResult;
+      if (reusableResearch) {
+        researchResult = existingResearchResult;
       } else {
         researchRunId = this.researchRuns.create({
           config: { symbols: readySymbols, config, options, series: serializableSeries, readiness, coverage },
-          strategyVersion: options.strategyVersion ?? RESEARCH_STRATEGY_VERSION,
+          strategyVersion: expectedResearchVersion,
           datasetVersion: coverage.datasetVersion,
           dataCutoff: endTime,
         });
         this.update(id, { researchRunId });
-        structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_started', operation: 'pipeline', pipelineRunId: id, researchRunId, datasetVersion: coverage.datasetVersion, dataCutoff: endTime, strategyVersion: options.strategyVersion ?? RESEARCH_STRATEGY_VERSION });
+        structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_started', operation: 'pipeline', pipelineRunId: id, researchRunId, datasetVersion: coverage.datasetVersion, dataCutoff: endTime, strategyVersion: expectedResearchVersion });
         researchResult = await this.runResearchChild(id, researchRunId, researchSeries, config, {
           ...options,
-          strategyVersion: options.strategyVersion ?? RESEARCH_STRATEGY_VERSION,
+          strategyVersion: expectedResearchVersion,
           datasetVersion: coverage.datasetVersion,
           dataCutoff: endTime,
         }, controller.signal);
@@ -268,7 +291,7 @@ export class PipelineManager {
       structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_funnel_completed', operation: 'pipeline', pipelineRunId: id, researchRunId, hypothesisCount: research.summary.hypothesisCount, fdrPassedCount: research.summary.fdrPassedCount, permutationPassedCount: research.summary.permutationPassedCount, stableCandidateCount: research.pairs.length });
 
       if (!research.pairs.length) {
-        if (partialFailure) warnings.push(`行情回补任务 ${backfillStatus}，但研究正常完成且没有可评分配对（共同样本不足）。`);
+        if (partialFailure) warnings.push(`行情回补任务 ${backfillStatus}；研究阶段会按共同样本结果保留连续评分状态。`);
         const emptyResult: PipelineResult = { research, ranking: [], portfolioBacktest: null, warnings };
         this.update(id, { status: partialFailure ? 'partial_failed' : 'completed_empty', stage: 'completed', progress: 1, result: emptyResult, warnings });
         structuredLog({ level: 'info', module: 'pipelineManager', stage: 'research_empty', operation: 'pipeline', pipelineRunId: id, researchRunId, stableCandidateCount: 0 });
@@ -288,8 +311,15 @@ export class PipelineManager {
         this.update(id, { stage: 'portfolio_backtest', progress: 0.84, pairBacktests });
         const previousPortfolioRunId = this.repository.get(id)?.portfolioBacktestRunId ?? null;
         const previousPortfolio = previousPortfolioRunId ? this.backtestRuns.getById(previousPortfolioRunId) : null;
-        if (previousPortfolio?.status === 'completed' && previousPortfolio.result) {
-          portfolioBacktest = previousPortfolio.result as PortfolioBacktestResult;
+        const previousPortfolioResult = previousPortfolio?.result as PortfolioBacktestResult | null | undefined;
+        const reusablePortfolio = previousPortfolio?.status === 'completed'
+          && !!previousPortfolioResult
+          && previousPortfolio.strategyVersion === PORTFOLIO_STRATEGY_VERSION
+          && (previousPortfolio.datasetVersion ?? null) === (coverage.datasetVersion ?? null)
+          && previousPortfolio.dataCutoff === endTime
+          && previousPortfolioResult.strategyVersion === PORTFOLIO_STRATEGY_VERSION;
+        if (reusablePortfolio) {
+          portfolioBacktest = previousPortfolioResult;
         } else {
           const portfolioRunId = this.backtestRuns.create({ config: { pairs: successfulPairs.map((pair) => pair.pairId), config: request.backtestConfig ?? {} }, strategyVersion: PORTFOLIO_STRATEGY_VERSION, datasetVersion: coverage.datasetVersion, dataCutoff: endTime });
           this.update(id, { portfolioBacktestRunId: portfolioRunId });
@@ -402,8 +432,16 @@ export class PipelineManager {
         const item = items[index];
         if (!item) return;
         const existingRun = item.runId ? this.backtestRuns.getById(item.runId) : null;
-        if (item.status === 'completed' && existingRun?.status === 'completed' && existingRun.result) {
-          item.result = existingRun.result as PortfolioBacktestResult;
+        const existingResult = existingRun?.result as PortfolioBacktestResult | null | undefined;
+        const reusableBacktest = item.status === 'completed'
+          && existingRun?.status === 'completed'
+          && !!existingResult
+          && existingRun.strategyVersion === PORTFOLIO_STRATEGY_VERSION
+          && (existingRun.datasetVersion ?? null) === (datasetVersion ?? null)
+          && existingRun.dataCutoff === endTime
+          && existingResult.strategyVersion === PORTFOLIO_STRATEGY_VERSION;
+        if (reusableBacktest) {
+          item.result = existingResult;
           continue;
         }
         item.status = 'pending';

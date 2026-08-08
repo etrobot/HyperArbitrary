@@ -7,7 +7,7 @@
  */
 import type { PaperPositionSide } from '../../../../shared/types.js';
 
-/** 配对方向以 follower 腿命名，回测的 BacktestTrade.side 与模拟持仓同口径 */
+/** 配对方向以 follower 腿命名，与组合回测逐笔交易及模拟持仓同口径。 */
 export type PairSide = PaperPositionSide;
 
 export interface ShockSignalInput {

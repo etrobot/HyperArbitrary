@@ -83,8 +83,13 @@ export class OptimizationRunRepository {
     };
   }
 
-  findByCacheKey(cacheKey: string): OptimizationRunRepository['getById'] extends (x: string) => infer R ? (Exclude<R, null>) | null : never {
-    const row = this.database.db.prepare('SELECT * FROM optimization_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, 'completed') as RunRow | undefined;
+  findByCacheKey(cacheKey: string, strategyVersion?: string | null): OptimizationRunRepository['getById'] extends (x: string) => infer R ? (Exclude<R, null>) | null : never {
+    const row = this.database.db.prepare(`
+      SELECT * FROM optimization_runs
+      WHERE cache_key = ? AND status = 'completed'
+        AND (? IS NULL OR strategy_version = ?)
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cacheKey, strategyVersion ?? null, strategyVersion ?? null) as RunRow | undefined;
     if (!row) return null;
     let config: unknown = null;
     let result: OptimizationResult | null = null;

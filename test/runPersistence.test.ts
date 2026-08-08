@@ -48,102 +48,75 @@ test('研究和回测完成结果写入 SQLite，服务重启后 latest 仍可�
   }
 });
 
-test('旧 v3 运行库先迁移任务列，再创建 latest 索引', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'hyperarbitrary-old-runs-'));
+test('旧 schema 明确拒绝启动，不做开发期兼容迁移', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hyperarbitrary-old-schema-'));
   const path = join(directory, 'runs.db');
   try {
-    const legacy = new DatabaseSync(path);
-    legacy.exec(`
+    const oldDatabase = new DatabaseSync(path);
+    oldDatabase.exec(`
       CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3');
-      CREATE TABLE research_runs (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, config_json TEXT NOT NULL, result_json TEXT NOT NULL);
-      CREATE TABLE backtest_runs (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, config_json TEXT NOT NULL, result_json TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '14');
     `);
-    legacy.close();
-
-    const database = new DatabaseClient(path);
-    try {
-      assert.equal(database.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '13');
-      assert.ok(database.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'research_runs_latest_idx'").get());
-      assert.ok(database.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'backtest_runs_latest_idx'").get());
-    } finally {
-      database.close();
-    }
+    oldDatabase.close();
+    assert.throws(() => new DatabaseClient(path), /当前代码需要 15.*不提供向后兼容迁移/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test('v12 的 15m 数据迁移到 5m schema 时保留旧 K 线并换算 Paper bar 计数', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'hyperarbitrary-interval-migration-'));
-  const path = join(directory, 'interval.db');
+test('即使 schema 版本号相同，旧 interval candle 表也拒绝启动', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hyperarbitrary-old-candle-'));
+  const path = join(directory, 'runs.db');
   try {
-    new DatabaseClient(path).close();
-    const legacy = new DatabaseSync(path);
-    legacy.exec(`
-      PRAGMA foreign_keys = OFF;
-      BEGIN;
-      DROP INDEX IF EXISTS candles_symbol_time_idx;
-      DROP INDEX IF EXISTS candles_interval_symbol_time_idx;
-      ALTER TABLE candles RENAME TO candles_v13;
+    const oldDatabase = new DatabaseSync(path);
+    oldDatabase.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '15');
+      INSERT INTO schema_meta (key, value) VALUES ('candle_interval', '15m');
+      CREATE TABLE candles (symbol TEXT, timestamp INTEGER, interval TEXT);
+    `);
+    oldDatabase.close();
+    assert.throws(() => new DatabaseClient(path), /candle 周期元数据|旧周期\/旧字段结构/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('当前 schema 缺少 5m/1d 元数据或独立日 K 表时拒绝补建', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hyperarbitrary-incomplete-schema-'));
+  const missingMetadataPath = join(directory, 'missing-metadata.db');
+  const missingDailyTablePath = join(directory, 'missing-daily-table.db');
+  try {
+    const missingMetadata = new DatabaseSync(missingMetadataPath);
+    missingMetadata.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '15');
+    `);
+    missingMetadata.close();
+    assert.throws(() => new DatabaseClient(missingMetadataPath), /缺少当前 candle 周期元数据（5m\/1d）/);
+
+    const missingDailyTable = new DatabaseSync(missingDailyTablePath);
+    missingDailyTable.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '15');
+      INSERT INTO schema_meta (key, value) VALUES ('candle_interval', '5m');
+      INSERT INTO schema_meta (key, value) VALUES ('daily_candle_interval', '1d');
       CREATE TABLE candles (
         symbol TEXT NOT NULL,
         timestamp INTEGER NOT NULL,
         close_timestamp INTEGER NOT NULL,
-        interval TEXT NOT NULL DEFAULT '15m',
         open REAL NOT NULL,
         high REAL NOT NULL,
         low REAL NOT NULL,
         close REAL NOT NULL,
         volume REAL NOT NULL,
         estimated_notional_volume REAL NOT NULL,
-        source TEXT NOT NULL DEFAULT 'hyperliquid-candle',
-        PRIMARY KEY (symbol, timestamp, interval)
+        source TEXT NOT NULL,
+        PRIMARY KEY (symbol, timestamp)
       );
-      INSERT INTO candles SELECT * FROM candles_v13;
-      DROP TABLE candles_v13;
-      CREATE INDEX candles_symbol_time_idx ON candles(symbol, timestamp);
-      CREATE INDEX candles_interval_symbol_time_idx ON candles(interval, symbol, timestamp);
-      INSERT INTO candles
-        (symbol, timestamp, close_timestamp, interval, open, high, low, close, volume, estimated_notional_volume)
-      VALUES ('LEGACY', 0, 899999, '15m', 1, 1, 1, 1, 1, 1);
-      INSERT INTO paper_accounts
-        (id, name, status, initial_capital, cash, config_json, created_at, updated_at)
-      VALUES ('account', 'legacy', 'active', 100000, 100000, '{"lookbackBars":100,"maxHoldBars":16}', 0, 0);
-      INSERT INTO paper_positions
-        (id, account_id, pair_key, leader, follower, lag_bars, side,
-         leader_direction, follower_direction, leader_size, follower_size,
-         leader_entry_px, follower_entry_px, leader_notional, follower_notional,
-         notional, margin, entry_fee, entry_slippage, funding_settled_through,
-         take_profit_pct, stop_loss_pct, max_hold_bars, entry_bar_timestamp,
-         opened_at, updated_at)
-      VALUES
-        ('position', 'account', 'A->B', 'A', 'B', 2, 'long_follower',
-         -1, 1, 1, 1, 100, 100, 100, 100, 200, 200, 0, 0, 0,
-         0.1, 0.1, 16, 0, 0, 0);
-      INSERT INTO research_runs
-        (id, created_at, status, progress, stage, config_json, result_json)
-      VALUES ('running-research', 0, 'running', 0.5, 'worker', '{}', '');
-      UPDATE schema_meta SET value = '12' WHERE key = 'schema_version';
-      UPDATE schema_meta SET value = '15m' WHERE key = 'candle_interval';
-      COMMIT;
     `);
-    legacy.close();
-
-    const database = new DatabaseClient(path);
-    try {
-      assert.equal(database.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()?.value, '13');
-      assert.equal(database.db.prepare("SELECT value FROM schema_meta WHERE key = 'candle_interval'").get()?.value, '5m');
-      const intervalColumn = (database.db.prepare('PRAGMA table_info(candles)').all() as Array<{ name: string; dflt_value: string | null }>).find((column) => column.name === 'interval');
-      assert.equal(intervalColumn?.dflt_value, "'5m'");
-      assert.equal(database.db.prepare("SELECT interval FROM candles WHERE symbol = 'LEGACY'").get()?.interval, '15m');
-      const account = database.db.prepare("SELECT config_json FROM paper_accounts WHERE id = 'account'").get() as { config_json: string };
-      assert.deepEqual(JSON.parse(account.config_json), { lookbackBars: 300, maxHoldBars: 48 });
-      assert.deepEqual({ ...database.db.prepare("SELECT lag_bars, max_hold_bars FROM paper_positions WHERE id = 'position'").get() }, { lag_bars: 6, max_hold_bars: 48 });
-      assert.equal(database.db.prepare("SELECT status FROM research_runs WHERE id = 'running-research'").get()?.status, 'failed');
-    } finally {
-      database.close();
-    }
+    missingDailyTable.close();
+    assert.throws(() => new DatabaseClient(missingDailyTablePath), /缺少当前 daily_candles 表/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

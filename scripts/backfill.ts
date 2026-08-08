@@ -2,10 +2,9 @@
  * 历史 K 线 / funding 回补。
  *
  * 用法：
- *   npm run backfill                  # 回补整个研究池（默认 210 天 = 180 研究 + 30 预热）
- *   npm run backfill -- BTC ETH       # 仅指定合约（默认 210 天）
- *   npm run backfill -- --days 90     # 整个研究池，90 天
- *   npm run backfill -- BTC ETH 90    # 指定合约，90 天
+ *   npm run backfill                  # 回补当前 5m 可用窗口（默认 17 天）
+ *   npm run backfill -- BTC ETH       # 仅指定合约（默认 17 天）
+ *   npm run backfill -- --days 7      # 整个研究池，7 天
  *
  * 重复执行使用 upsert，不产生重复 bar；已有数据时只补齐缺失窗口。
  */
@@ -18,10 +17,11 @@ import {
   HistoryIngestService,
   MarketHistoryRepository,
 } from '../backend/src/services/klineIngest.js';
+import { DEFAULT_BACKFILL_DAYS } from '../shared/constants.js';
 
 function parseArgs(raw: string[]): { symbols: string[]; days: number; all: boolean } {
   const symbols: string[] = [];
-  let days = 210;
+  let days = DEFAULT_BACKFILL_DAYS;
   let all = false;
   for (let i = 0; i < raw.length; i += 1) {
     const arg = raw[i];
@@ -30,9 +30,6 @@ function parseArgs(raw: string[]): { symbols: string[]; days: number; all: boole
     const equals = /^--days=(\d+)$/.exec(arg);
     if (equals) { days = Number(equals[1]); continue; }
     if (arg === '--days') { const next = raw[++i]; days = next === undefined ? days : Number(next); continue; }
-    const numeric = /^\d+$/.test(arg);
-    // 末位不加 -- 前缀的数字视为天数，便于兼容 `npm run backfill -- BTC 90`。
-    if (numeric && i === raw.length - 1 && symbols.length > 0) { days = Number(arg); continue; }
     symbols.push(arg);
   }
   if (!all && symbols.length === 0) all = true;
@@ -62,14 +59,14 @@ try {
   }
 
   console.log(`回补 ${symbols.length} 个合约，窗口 ${days} 天`);
-  const summary = await ingest.backfillSymbols(symbols, { startTime, endTime });
+  const summary = await ingest.backfillSymbols(symbols, { startTime, endTime, includeDailyCandles: true });
   for (const symbol of summary.results) {
     const detail = symbol.error
       ? `error=${symbol.error}`
-      : `candles=${symbol.candles} funding=${symbol.funding}`;
+      : `candles=${symbol.candles} dailyCandles=${symbol.dailyCandles} funding=${symbol.funding}`;
     console.log(`${symbol.symbol}: ${detail}`);
   }
-  console.log(`完成：candles=${summary.candlesSaved}, funding=${summary.fundingSaved}, failed=${summary.failed}/${summary.requested}`);
+  console.log(`完成：candles=${summary.candlesSaved}, dailyCandles=${summary.dailyCandlesSaved}, funding=${summary.fundingSaved}, failed=${summary.failed}/${summary.requested}`);
 } finally {
   database.close();
 }

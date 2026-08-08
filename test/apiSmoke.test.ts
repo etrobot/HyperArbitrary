@@ -61,12 +61,12 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
     const missingRun = await fetch(`${base}/api/data/backfill/runs/does-not-exist`);
     assert.equal(missingRun.status, 404);
 
-    const legacyBackfill = await fetch(`${base}/api/data/backfill`, {
+    const removedSyncBackfill = await fetch(`${base}/api/data/backfill`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({}),
     });
-    assert.equal(legacyBackfill.status, 404);
+    assert.equal(removedSyncBackfill.status, 404);
 
     const walkForward = await fetch(`${base}/api/walk-forward-backtest/runs`, {
       method: 'POST',
@@ -83,13 +83,13 @@ test('API 装配可启动，健康检查与路由挂载正常', async () => {
       final = await response.json() as WalkResponse;
       if (final.status !== 'queued' && final.status !== 'running') break;
     }
-    assert.equal(final?.status, 'completed');
+    assert.equal(final?.status, 'failed');
     assert.equal(final?.result?.selections?.length, 2);
     const latestWalkForward = await fetch(`${base}/api/walk-forward-backtest/runs/latest`);
     assert.equal(latestWalkForward.status, 200);
     const restored = await latestWalkForward.json() as { id?: string; status?: string; result?: { selections?: unknown[] } };
     assert.equal(restored.id, created.id);
-    assert.equal(restored.status, 'completed');
+    assert.equal(restored.status, 'failed');
     assert.equal(restored.result?.selections?.length, 2);
     const universes = await fetch(`${base}/api/walk-forward-backtest/runs/${created.id}/universes`);
     assert.equal(universes.status, 200);

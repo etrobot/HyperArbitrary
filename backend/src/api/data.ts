@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { DEFAULT_BACKFILL_DAYS } from '../../../shared/constants.js';
 import { HOUR, type HistoryIngestService, type MarketHistoryRepository } from '../services/klineIngest.js';
 import { computeCoverage } from '../services/dataCoverage.js';
 import { BackfillManager } from '../services/backfillManager.js';
@@ -27,11 +28,11 @@ export function createDataRouter(
     }
   });
 
-  /** 半年覆盖 / 缺口 / 数据版本查询（§11.1）。 */
+  /** 当前 5m 可用窗口的覆盖 / 缺口 / 数据版本查询。 */
   router.get('/coverage', async (request, response, next) => {
     try {
-      const days = Number(request.query.days ?? 210);
-      const nDays = Number.isFinite(days) && days > 0 ? Math.trunc(days) : 210;
+      const days = Number(request.query.days ?? DEFAULT_BACKFILL_DAYS);
+      const nDays = Number.isFinite(days) && days > 0 ? Math.trunc(days) : DEFAULT_BACKFILL_DAYS;
       const symbols = Array.isArray(request.query.symbols)
         ? (request.query.symbols as string[]).filter(Boolean)
         : typeof request.query.symbols === 'string' && request.query.symbols
@@ -52,7 +53,7 @@ export function createDataRouter(
   router.post('/backfill/runs', async (request, response, next) => {
     try {
       const body = request.body as { symbols?: string[]; days?: number; endTime?: number } | undefined;
-      const days = body?.days && Number.isFinite(body.days) && body.days > 0 ? Math.trunc(body.days) : 210;
+      const days = body?.days && Number.isFinite(body.days) && body.days > 0 ? Math.trunc(body.days) : DEFAULT_BACKFILL_DAYS;
       const endTime = body?.endTime ?? Date.now();
       const startTime = endTime - days * 24 * HOUR;
       let symbols = body?.symbols?.filter(Boolean) ?? [];

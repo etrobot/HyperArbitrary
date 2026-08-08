@@ -21,12 +21,15 @@ import type {
 import {
   BARS_PER_DAY,
   BARS_PER_HOUR,
+  DEFAULT_BACKFILL_DAYS,
   DEFAULT_FDR_Q,
   DEFAULT_LOOKBACK_BARS,
   DEFAULT_MAX_LAG_BARS,
   DEFAULT_MIN_OVERLAP_BARS,
   DEFAULT_PERMUTATIONS,
+  DEFAULT_RESEARCH_DAYS,
   DEFAULT_TRAIN_RATIO,
+  RESULT_CACHE_NAMESPACE,
 } from '../../shared/constants';
 import { Sidebar, type AppView } from './components/layout/Sidebar';
 import { Topbar } from './components/layout/Topbar';
@@ -80,8 +83,11 @@ const STAGE_LABELS: Record<string, string> = {
   research: '滚动研究', pair_backtests: '回测候选', portfolio_backtest: '组合回测', ranking: '生成评分榜', completed: '已完成',
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+const STORAGE_NAMESPACE = `${RESULT_CACHE_NAMESPACE}.`;
+const PIPELINE_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}pipelineRunId`;
+const WALK_FORWARD_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}walkForwardRunId`;
 const defaultEndDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
-const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - 30 * DAY_MS).toISOString().slice(0, 10);
+const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - DEFAULT_RESEARCH_DAYS * DAY_MS).toISOString().slice(0, 10);
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -119,10 +125,19 @@ export default function App(): ReactElement {
   const [walkStartDate, setWalkStartDate] = useState(defaultStartDate);
   const [walkEndDate, setWalkEndDate] = useState(defaultEndDate);
   const [walkTopPairs, setWalkTopPairs] = useState(5);
-  const [walkUniverseMode, setWalkUniverseMode] = useState<MarketUniverseMode>('candle_notional_24h');
+  const [walkUniverseMode, setWalkUniverseMode] = useState<MarketUniverseMode>('daily_candle_notional');
   const [walkFallbackPolicy, setWalkFallbackPolicy] = useState<MarketUniverseFallbackPolicy>('strict');
   const walkForwardActive = busy || walkForward?.status === 'queued' || walkForward?.status === 'running';
   const pipelineActive = pipeline?.status === 'queued' || pipeline?.status === 'running';
+
+  useEffect(() => {
+    const staleKeys: string[] = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith('hyperarbitrary.') && !key.startsWith(STORAGE_NAMESPACE)) staleKeys.push(key);
+    }
+    for (const key of staleKeys) localStorage.removeItem(key);
+  }, []);
 
   const loadMarkets = async () => {
     try { setError(null); setBusy(true); const snapshot = await fetchMarkets(); setMarkets(snapshot); if (!selectedMarket && snapshot.rankings[0]) setSelectedMarket(snapshot.rankings[0]); }
@@ -172,26 +187,26 @@ export default function App(): ReactElement {
     setView('research'); setError(null); setBusy(true); setPipeline(null);
     try {
       const created = await createPipelineRun({
-        days: 210,
+        days: DEFAULT_BACKFILL_DAYS,
         researchConfig,
         rollingOptions: { folds: 3, trend: true },
         backtestConfig,
         runPortfolioBacktest: true,
       });
-      localStorage.setItem('hyperarbitrary.pipelineRunId', created.id);
+      localStorage.setItem(PIPELINE_RUN_STORAGE_KEY, created.id);
       const initial = await fetchPipelineRun(created.id);
       applyPipelineResult(initial);
       const final = await waitForPipeline(created.id, applyPipelineResult);
       applyPipelineResult(final);
       if (final.status === 'failed' || final.status === 'cancelled') setError(final.error ?? `pipeline ${final.status}`);
-      localStorage.removeItem('hyperarbitrary.pipelineRunId');
+      localStorage.removeItem(PIPELINE_RUN_STORAGE_KEY);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally { setBusy(false); }
   };
 
   useEffect(() => {
-    const savedId = localStorage.getItem('hyperarbitrary.pipelineRunId');
+    const savedId = localStorage.getItem(PIPELINE_RUN_STORAGE_KEY);
     void (async () => {
       try {
         const initial = savedId ? await fetchPipelineRun(savedId) : await fetchLatestPipelineRun();
@@ -204,13 +219,13 @@ export default function App(): ReactElement {
           applyPipelineResult(final);
           if (final.status === 'failed' || final.status === 'cancelled') setError(final.error ?? `pipeline ${final.status}`);
         }
-        if (savedId) localStorage.removeItem('hyperarbitrary.pipelineRunId');
+        if (savedId) localStorage.removeItem(PIPELINE_RUN_STORAGE_KEY);
       } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
     })();
   }, []);
 
   useEffect(() => {
-    const savedId = localStorage.getItem('hyperarbitrary.walkForwardRunId');
+    const savedId = localStorage.getItem(WALK_FORWARD_RUN_STORAGE_KEY);
     void (async () => {
       try {
         const initial = savedId ? await fetchWalkForwardRun(savedId) : await fetchLatestWalkForwardRun();
@@ -225,7 +240,7 @@ export default function App(): ReactElement {
         } else if (initial.result) {
           setView('backtest');
         }
-        localStorage.removeItem('hyperarbitrary.walkForwardRunId');
+        localStorage.removeItem(WALK_FORWARD_RUN_STORAGE_KEY);
       } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
     })();
   }, []);
@@ -247,13 +262,13 @@ export default function App(): ReactElement {
     const request: WalkForwardBacktestRequest = { startTime, endTime, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: walkTopPairs, marketUniverseMode: walkUniverseMode, fallbackPolicy: walkFallbackPolicy, researchConfig, rollingOptions: { folds: 3, trend: true }, backtestConfig, backfill: true };
     try {
       const created = await createWalkForwardRun(request);
-      localStorage.setItem('hyperarbitrary.walkForwardRunId', created.id);
+      localStorage.setItem(WALK_FORWARD_RUN_STORAGE_KEY, created.id);
       const initial = await fetchWalkForwardRun(created.id);
       applyWalkForward(initial);
       const final = await waitForWalkForward(created.id, applyWalkForward);
       applyWalkForward(final);
       if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `walk-forward ${final.status}`);
-      localStorage.removeItem('hyperarbitrary.walkForwardRunId');
+      localStorage.removeItem(WALK_FORWARD_RUN_STORAGE_KEY);
     } catch (caught) { setError(errorMessage(caught)); }
     finally { setBusy(false); }
   };

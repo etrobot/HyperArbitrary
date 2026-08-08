@@ -1,9 +1,14 @@
 export const APP_NAME = 'HyperArbitrary';
 export const APP_VERSION = '0.1.0';
 
-/** Result/cache namespaces. Bump strategy when statistical or trading semantics change. */
-export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v6-5m-fft-unordered-adaptive-folds';
-export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v7-5m-ranked-selection';
+/**
+ * Result/cache namespaces.  These are deliberately changed for the current
+ * development line: persisted results from the previous rolling implementation
+ * must never be interpreted as if they came from this one.
+ */
+export const RESULT_CACHE_NAMESPACE = 'hyperarbitrary.v16';
+export const RESEARCH_STRATEGY_VERSION = 'lead-lag-research-v8-5m-daily-rolling-score';
+export const PORTFOLIO_STRATEGY_VERSION = 'lead-lag-portfolio-v11-5m-daily-score-topk';
 
 export const DEFAULT_PORT = 8000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 60_000;
@@ -15,12 +20,14 @@ export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 /** Public bulk market-data archive; avoids the requester-pays S3 asset_ctxs path. */
 export const HYPERLIQUID_MARKET_ARCHIVE_URL = 'https://frequenthippo.ddns.net/wp-content/uploads/hyperliquid_download-data.7z';
 export const HYPERLIQUID_CANDLE_INTERVAL = '5m';
+export const HYPERLIQUID_DAILY_CANDLE_INTERVAL = '1d';
 export const HYPERLIQUID_REQUEST_TIMEOUT_MS = 15_000;
-/** candleSnapshot 单次最多返回 5000 根 K 线，回补必须分页 */
-export const CANDLE_PAGE_LIMIT = 5000;
+/** 官方 candleSnapshot 只保留最近 5000 根；它不是可向前翻页的单页上限。 */
+export const HYPERLIQUID_CANDLE_HISTORY_BARS = 5000;
 
 export const MINUTE_MS = 60 * 1000;
 export const HOUR_MS = 60 * MINUTE_MS;
+export const DAY_MS = 24 * HOUR_MS;
 export const BAR_MINUTES = 5;
 export const BAR_MS = BAR_MINUTES * MINUTE_MS;
 export const BARS_PER_HOUR = HOUR_MS / BAR_MS;
@@ -32,9 +39,10 @@ export const BARS_PER_YEAR = 365 * BARS_PER_DAY;
 export const DEFAULT_TAKER_FEE_RATE = 0.00045;
 export const DEFAULT_MAKER_FEE_RATE = 0.00015;
 
-export const DEFAULT_LOOKBACK_BARS = 720 * BARS_PER_HOUR;
+/** 7 天观察窗；配合三折、每日前推可在官方最近 5000 根 5m 数据内执行。 */
+export const DEFAULT_LOOKBACK_BARS = 7 * BARS_PER_DAY;
 export const DEFAULT_MAX_LAG_BARS = 6 * BARS_PER_HOUR;
-export const DEFAULT_MIN_OVERLAP_BARS = 240 * BARS_PER_HOUR;
+export const DEFAULT_MIN_OVERLAP_BARS = 3 * BARS_PER_DAY;
 export const DEFAULT_FDR_Q = 0.1;
 export const DEFAULT_PERMUTATIONS = 200;
 export const DEFAULT_TRAIN_RATIO = 0.6;
@@ -69,11 +77,11 @@ export const DEFAULT_PAPER_ACCOUNT_NAME = 'HyperArbitrary Paper';
 // 数据与研究窗口（5m bar，Hyperliquid 24/7）
 // ---------------------------------------------------------------------------
 
-/** 研究窗口：最近 180 天 */
-export const DEFAULT_RESEARCH_DAYS = 180;
-/** 研究窗口之前的额外预热区间，供滚动折训练与趋势特征预热 */
-export const DEFAULT_WARMUP_DAYS = 30;
-/** 行情回补完整窗口：180 天研究 + 30 天预热 = 210 天 */
+/** 默认 walk-forward 交易窗口：最近 7 天。 */
+export const DEFAULT_RESEARCH_DAYS = 7;
+/** 额外 10 天用于三折滚动评分与特征预热。 */
+export const DEFAULT_WARMUP_DAYS = 10;
+/** 5m 官方可用窗口约 17 天。 */
 export const TOTAL_HISTORY_DAYS = DEFAULT_RESEARCH_DAYS + DEFAULT_WARMUP_DAYS;
 /** 脚本回补默认天数 */
 export const DEFAULT_BACKFILL_DAYS = TOTAL_HISTORY_DAYS;
@@ -92,8 +100,8 @@ export const DEFAULT_ROLLING_VALIDATION_RATIO = 0.2;
 export const DEFAULT_ROLLING_FOLDS = 3;
 /** 验证窗样本不足时，判定候选无效所需的最小 bar 数（含 lag+2 缓冲） */
 export const MIN_VALIDATION_BARS = 12 * BARS_PER_HOUR;
-/** 滚动窗口前推步长（5m bar），默认 2 周 */
-export const DEFAULT_ROLL_STEP_BARS = 14 * BARS_PER_DAY;
+/** 滚动窗口前推步长（5m bar），默认 1 天。 */
+export const DEFAULT_ROLL_STEP_BARS = BARS_PER_DAY;
 
 // ---------------------------------------------------------------------------
 // 趋势模块（5m 多尺度，时间跨度保持不变）

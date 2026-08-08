@@ -208,7 +208,7 @@ export class MarketRepository {
     return { snapshot, capturedAt: row.captured_at, ageMs: Math.max(0, asOf - row.captured_at) };
   }
 
-  /** 用于 candle_notional_24h 模式的历史已知市场全集。 */
+  /** 用于独立日 K 市场池回补的历史已知市场全集。 */
   allKnownSymbols(): string[] {
     const rows = this.database.db
       .prepare('SELECT symbol FROM markets ORDER BY symbol ASC')

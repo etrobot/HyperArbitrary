@@ -7,6 +7,7 @@ metaAndAssetCtxs
   -> markets / market_snapshots / asset_context_snapshots / market_rankings
 
 candleSnapshot(interval=5m)  -> candles
+candleSnapshot(interval=1d)  -> daily_candles
 fundingHistory               -> funding_rates
 
 candles + funding_rates
@@ -21,16 +22,16 @@ candles + funding_rates
 
 ## 2. Schema 版本
 
-当前 `SCHEMA_VERSION = 13`。启动时会读取 `schema_meta.schema_version`，支持的旧版本按迁移顺序升级；未知或不兼容结构直接报错，不会依赖 `CREATE TABLE IF NOT EXISTS` 猜测旧表形态。
+当前 `SCHEMA_VERSION = 15`。启动时必须读取到完全匹配的 schema 版本；开发阶段不执行旧版本迁移，也不尝试从旧字段猜测数据语义。旧数据库需要显式整理或重建。
 
-v11 的 candle 主键和索引显式包含 `interval`：
+5m candle 已是独立的当前表结构：
 
 ```text
-PRIMARY KEY (symbol, timestamp, interval)
-INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
+PRIMARY KEY (symbol, timestamp)
+INDEX candles_symbol_time_idx (symbol, timestamp)
 ```
 
-生产 candle 主路径只写入和读取 `interval = '5m'`。主键保留 `interval` 是结构保护：旧 15m/1h 数据会原样保留，但不能混入覆盖率、成交额、研究或回测。v13 同时迁移 Paper 中按 bar 保存的时长，保持真实时间尺度不变。
+不存在其他周期的兼容行或 `interval` 兼容列；1d candle 始终写入独立 `daily_candles`。
 
 ## 3. 市场快照
 
@@ -59,35 +60,38 @@ INDEX candles_interval_symbol_time_idx (interval, symbol, timestamp)
 | `symbol` | Hyperliquid 合约名 |
 | `timestamp` | bar 开始时间，UTC 毫秒 |
 | `close_timestamp` | bar 结束时间，用于排除未收盘 bar |
-| `interval` | 主路径固定为 `5m` |
 | `open/high/low/close` | OHLC |
 | `volume` | 基础资产成交量 |
 | `estimated_notional_volume` | `volume * (high + low + close) / 3` 的估算名义成交额 |
 | `source` | 默认 `hyperliquid-candle` |
 
-写入使用 `(symbol, timestamp, interval)` 幂等 upsert。查询区间统一为 `[startTime, endTime)`，并按 `close_timestamp <= dataCutoff` 排除形成中的 bar。
+写入使用 `(symbol, timestamp)` 幂等 upsert。查询区间统一为 `[startTime, endTime)`，并按 `close_timestamp <= dataCutoff` 排除形成中的 bar。
 
-Hyperliquid candle 请求固定使用 `5m`。单次返回受 5000 根限制，回补器分页并复用 upsert，因此重复任务不会制造重复 bar。动态市场池先只回补全量候选的 candle；每日 selection 冻结后，再只为实际入选标的回补 funding。
+研究、信号与交易的 Hyperliquid candle 请求固定使用 `5m`。官方只保留最近 5000 根，回补器一次请求该窗口并复用 upsert；请求更早时间不会得到额外历史。
 
-### 24 小时 as-of 成交额
+## 5. Daily Candles 与 as-of 成交额
 
-动态市场池从 `asOf - 24h` 到 `asOf` 汇总 `estimated_notional_volume`。一个标的必须恰好有 288 根不同的 5m bar 才能进入当日排行：
+### `daily_candles`
+
+`daily_candles` 按 `(symbol, timestamp)` 保存 Hyperliquid `interval = '1d'` 的 UTC 自然日 OHLCV。日 K 与 `candles` 分表，避免市场池排名数据进入 5m 覆盖率、研究和交易时间轴。
+
+每个 UTC 00:00 决策点只读取前一个完整 UTC 日的行，并使用：
 
 ```text
-HAVING COUNT(*) = 288
+estimated_notional_volume = volume * (high + low + close) / 3
 ```
 
-该检查会排除缺口和较晚上市标的。结果是 candle 派生估算值，不等同于实时 API 的 `dayNtlVlm`。
+按估算成交额降序、symbol 升序确定 Top 50。形成中的当日日 K 不可进入排名；该结果是日 K 派生估算值，不等同于实时 API 的滚动 `dayNtlVlm`。动态回补先为全量已知市场下载日 K，再只为各日 Top 50 的并集下载 5m。
 
-## 5. Funding
+## 6. Funding
 
 ### `funding_rates`
 
-按 `(symbol, timestamp)` 保存逐小时 `funding_rate`。Hyperliquid 返回时间可能有毫秒抖动，写入和读取均归一到 UTC 小时桶；同一小时多条旧记录会合并平均。
+按 `(symbol, timestamp)` 保存逐小时 `funding_rate`。Hyperliquid 返回时间可能有毫秒抖动，写入时归一到 UTC 小时桶并合并同小时观测。
 
 5m candle 不改变资金费率结算频率：回测和 Paper Trading 只在 UTC 整点处理一次。双腿任一小时样本缺失时不回填当前值，也不推进该持仓的 `funding_settled_through`。
 
-## 6. 研究与回测运行
+## 7. 研究与回测运行
 
 ### `research_runs` / `backtest_runs`
 
@@ -105,7 +109,7 @@ HAVING COUNT(*) = 288
 
 `optimization_runs`、`optimization_trials` 和 `optimization_sensitivity` 保存寻优任务、试验结果、缓存命中和逐轴敏感度。worker 不共享 `DatabaseSync` 句柄，结果由主线程落库。
 
-## 7. 动态 Walk-Forward
+## 8. 动态 Walk-Forward
 
 `walk_forward_backtest_runs`、`daily_market_universes` 和 `daily_pair_rankings` 保存：
 
@@ -116,7 +120,7 @@ HAVING COUNT(*) = 288
 
 selection 只能在 `effectiveFrom` 之后开仓，不能把后来发现的配对回填到更早 bar。
 
-## 8. Paper Trading
+## 9. Paper Trading
 
 - `paper_accounts`：现金、权益累计项、状态和配置。
 - `paper_positions`：一行保存一个配对的两腿、保证金、funding 水位和 sigma TP/SL。
@@ -126,7 +130,7 @@ selection 只能在 `effectiveFrom` 之后开仓，不能把后来发现的配�
 
 服务重启后账户和开放持仓从 SQLite 恢复；没有账户时调度器不会创建订单状态。
 
-## 9. 覆盖率与可复现性
+## 10. 覆盖率与可复现性
 
 `GET /api/data/coverage` 按 5m 自然网格检查每个 symbol 的缺口、首尾时间和已收盘 bar。数据完整时根据明确排序后的行生成 `datasetVersion`；数据、截止时间或算法版本变化都会隔离缓存。
 
@@ -141,6 +145,6 @@ selection 只能在 `effectiveFrom` 之后开仓，不能把后来发现的配�
 
 所有数据库时间使用 UTC 毫秒，展示层再转换为本地时区。
 
-## 10. 并发约束
+## 11. 并发约束
 
 SQLite 连接使用 WAL、`synchronous = NORMAL`、外键和 busy timeout。写事务使用 `BEGIN IMMEDIATE`，避免多写者从读事务升级时直接触发 `SQLITE_BUSY`。worker thread 必须创建自己的数据库连接或只接收可序列化数据，不能跨线程传递 `node:sqlite` 句柄。

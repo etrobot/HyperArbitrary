@@ -17,11 +17,7 @@ export class MarketDataService {
     const latest = this.repository.latestSnapshot();
     const latestAt = latest ? Date.parse(latest.capturedAt) : Number.NaN;
     const stale = !Number.isFinite(latestAt) || Date.now() - latestAt >= this.snapshotTtlMs;
-    // 旧版本快照可能只保存了过滤后的 8~25 个市场；在 Top 50 规则切换后，
-    // 即使 TTL 尚未到期也必须重新抓取，避免研究继续使用旧的窄样本。
-    const expectedCount = latest ? Math.min(DEFAULT_MARKET_LIMIT, latest.universeCount) : DEFAULT_MARKET_LIMIT;
-    const hasTopVolumeShape = Boolean(latest && latest.rankings.length >= expectedCount);
-    if (!forceRefresh && latest && !stale && hasTopVolumeShape) return latest;
+    if (!forceRefresh && latest && !stale) return latest;
     try {
       return await this.refresh();
     } catch (error) {

@@ -58,6 +58,7 @@ import {
 } from '../backtest/signals/leadLag.js';
 import type { DatabaseClient } from '../db/client.js';
 import { DEFAULT_RESEARCH_CONFIG } from '../research/engine.js';
+import { requiredResearchBars } from '../research/requirements.js';
 import type { ResearchRunRepository } from '../repositories/pairs.js';
 import type { PaperRepository } from '../repositories/paper.js';
 import type { HistoryIngestService, MarketHistoryRepository } from './klineIngest.js';
@@ -143,7 +144,8 @@ export class CachedResearchProvider implements PaperResearchProvider {
     // The cutoff is part of the cache contract. 5m alignment keeps the TTL
     // cache reusable within one closed-bar boundary.
     const endTime = alignToBar(Date.now());
-    const startTime = endTime - (config.lookbackBars + config.maxLagBars + 24 * BARS_PER_HOUR) * BAR_MS;
+    const requiredBars = requiredResearchBars(config, { folds: 3 });
+    const startTime = endTime - requiredBars * BAR_MS;
     await this.ingest?.backfillSymbols(symbols, { startTime, endTime });
 
     const bars = this.history.candles(symbols, startTime, endTime);

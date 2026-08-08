@@ -7,6 +7,7 @@
  * PairRuntime。
  */
 import {
+  BAR_MS,
   PORTFOLIO_STRATEGY_VERSION,
   RESEARCH_STRATEGY_VERSION,
   TREND_CONFIG_VERSION,
@@ -31,8 +32,10 @@ import { BACKTEST_FEATURE_ENGINE_VERSION, type BacktestContext, getBacktestPairF
 import { getBacktestContext } from './contextCache.js';
 import type { BacktestSeries } from './portfolioEngine.js';
 import {
+  barCloseBoundaryTimestamp,
   evaluatePairExit,
   evaluateShockSignal,
+  heldBarsAtBarClose,
   pairGrossReturn,
   resolveMaxHoldBars,
   sidesForRelation,
@@ -168,7 +171,7 @@ function baseResult(input: {
     universes: [],
     dailySelectionStats: { requestedDays: input.selections.length, readyDays: 0, emptyDays: 0, unavailableDays: 0, failedDays: 0, uniquePairs: 0, turnover: 0 },
     survivorBias: input.selections.some((selection) => selection.warnings.some((warning) => warning.includes('survivor'))),
-    marketUniverseMode: 'candle_notional_24h',
+    marketUniverseMode: 'daily_candle_notional',
     researchStrategyVersion: RESEARCH_STRATEGY_VERSION,
     backtestStrategyVersion: input.strategyVersion ?? PORTFOLIO_STRATEGY_VERSION,
     featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION,
@@ -209,7 +212,7 @@ export function runDynamicPortfolioBacktest(input: {
   });
   const result = baseResult({ config, selections: schedule, datasetVersion: input.datasetVersion, dataCutoff: input.dataCutoff ?? input.endTime, strategyVersion: input.strategyVersion });
   result.featureEngineVersion = context.featureEngineVersion;
-  result.marketUniverseMode = (schedule.find((selection) => selection.marketUniverseId)?.marketUniverseId.includes('recorded') ? 'recorded_snapshot' : 'candle_notional_24h');
+  result.marketUniverseMode = (schedule.find((selection) => selection.marketUniverseId)?.marketUniverseId.includes('recorded') ? 'recorded_snapshot' : 'daily_candle_notional');
   result.dailySelectionStats = {
     requestedDays: schedule.length,
     readyDays: schedule.filter((selection) => selection.status === 'ready').length,
@@ -241,7 +244,19 @@ export function runDynamicPortfolioBacktest(input: {
   if (!globalTimestamps.length) {
     const selectedPairCount = schedule.reduce((sum, selection) => sum + selection.pairs.length, 0);
     if (!selectedPairCount) {
-      result.warnings.push('每日研究没有产生可评分配对，因此未启动动态组合回测');
+      const unavailableDays = schedule.filter((selection) => selection.status === 'unavailable').length;
+      const failedDays = schedule.filter((selection) => selection.status === 'failed').length;
+      const emptyDays = schedule.filter((selection) => selection.status === 'empty').length;
+      const notResearchedDays = unavailableDays + failedDays;
+      if (emptyDays && notResearchedDays) {
+        result.warnings.push(`动态组合回测已完成，但交易数为 0：${emptyDays} 个决策日已执行滚动评分却没有形成可评分配对；${unavailableDays} 个行情/市场池不可用、${failedDays} 个研究失败的决策日未执行滚动评分`);
+      } else if (notResearchedDays) {
+        result.warnings.push(`没有生成动态 Top K：${unavailableDays} 个决策日行情/市场池不可用，${failedDays} 个决策日研究失败；这些日期未执行滚动评分`);
+      } else if (emptyDays) {
+        result.warnings.push(`每日滚动评分已执行；动态组合回测已完成，但 ${emptyDays} 个决策日均未形成具备共同样本的可评分配对，本次交易数为 0`);
+      } else {
+        result.warnings.push('selection 日程为空，未生成动态 Top K');
+      }
     } else if (!context.timestamps.length) {
       result.warnings.push(`已选择 ${selectedPairCount} 个配对，但入选标的没有加载到可用的 5m K 线`);
     } else {
@@ -371,12 +386,13 @@ export function runDynamicPortfolioBacktest(input: {
         followerPrice: follower,
         notional: position.notional,
       });
+      const heldBars = heldBarsAtBarClose(position.entryTimestamp, timestamp);
       const decision = evaluatePairExit({
         grossReturn,
         funding: position.funding,
         entryFee: position.entryFee,
         notional: position.notional,
-        heldBars: p - position.entryGlobalIndex,
+        heldBars,
         takeProfitPct: position.pair.takeProfit,
         stopLossPct: position.pair.stopLoss,
         maxHoldBars: position.pair.maxHold,
@@ -385,13 +401,12 @@ export function runDynamicPortfolioBacktest(input: {
       const exitFee = takerFee(position.notional);
       const exitSlippage = slippageCost(position.notional);
       const pnl = position.notional * grossReturn + position.funding - exitFee - exitSlippage;
-      const heldBars = p - position.entryGlobalIndex;
       cash += position.margin + pnl;
       const trade: PortfolioTrade = {
         pairId: position.pair.pair.pairId,
         entryTimestamp: position.entryTimestamp,
         entryIndex: position.entryGlobalIndex,
-        exitTimestamp: timestamp,
+        exitTimestamp: barCloseBoundaryTimestamp(timestamp),
         exitIndex: p,
         leader: position.pair.pair.leader,
         follower: position.pair.pair.follower,
@@ -432,7 +447,9 @@ export function runDynamicPortfolioBacktest(input: {
     }
 
     // C. 仅 active selection 的候选可以产生新订单，信号仍在下一根 bar 开盘成交。
-    if (p < globalTimestamps.length - 1 && active?.status === 'ready') {
+    const hasExactNextBar = p < globalTimestamps.length - 1
+      && at(globalTimestamps, p + 1) === timestamp + BAR_MS;
+    if (hasExactNextBar && active?.status === 'ready') {
       const equityNow = currentEquity(timestamp);
       const net = exposure();
       const globalIndex = context.timestampIndex.get(timestamp);
@@ -525,6 +542,8 @@ export function runDynamicPortfolioBacktest(input: {
           net[followerIndex] = (net[followerIndex] ?? 0) + split.followerNotional * runtime.followerDirection;
         }
       }
+    } else if (p < globalTimestamps.length - 1 && !hasExactNextBar) {
+      skipReasons.time_gap = (skipReasons.time_gap ?? 0) + 1;
     }
 
     const unrealized = currentEquity(timestamp) - cash - open.reduce((sum, position) => sum + position.margin, 0) - pendingForNext.reduce((sum, entry) => sum + entry.margin, 0) + pendingExecutionCosts;
@@ -544,11 +563,11 @@ export function runDynamicPortfolioBacktest(input: {
     const exitFee = takerFee(position.notional);
     const exitSlippage = slippageCost(position.notional);
     const pnl = position.notional * grossReturn + position.funding - exitFee - exitSlippage;
-    const heldBars = lastIndex - position.entryGlobalIndex;
+    const heldBars = heldBarsAtBarClose(position.entryTimestamp, lastTimestamp);
     cash += position.margin + pnl;
     trades.push({
       pairId: position.pair.pair.pairId, entryTimestamp: position.entryTimestamp, entryIndex: position.entryGlobalIndex,
-      exitTimestamp: lastTimestamp, exitIndex: lastIndex, leader: position.pair.pair.leader, follower: position.pair.pair.follower,
+      exitTimestamp: barCloseBoundaryTimestamp(lastTimestamp), exitIndex: lastIndex, leader: position.pair.pair.leader, follower: position.pair.pair.follower,
       side: position.pair.side, exitReason: 'end_of_data', entryNotional: position.notional, leaderNotional: position.leaderNotional,
       followerNotional: position.followerNotional, pnl, fees: position.entryFee + exitFee, funding: position.funding,
       slippage: position.entrySlippage + exitSlippage, returnPct: position.notional > 0 ? pnl / position.notional * 100 : 0,

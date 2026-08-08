@@ -103,7 +103,7 @@ export class WalkForwardRepository {
       status: statuses.includes(row.status as WalkForwardStatus) ? row.status as WalkForwardStatus : 'failed',
       stage: stages.includes(row.stage as WalkForwardStage) ? row.stage as WalkForwardStage : 'reporting',
       progress: row.progress,
-      request: parse<WalkForwardBacktestRequest>(row.request_json, { startTime: 0, endTime: 0, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: 0, marketUniverseMode: 'candle_notional_24h', fallbackPolicy: 'strict' }),
+      request: parse<WalkForwardBacktestRequest>(row.request_json, { startTime: 0, endTime: 0, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: 0, marketUniverseMode: 'daily_candle_notional', fallbackPolicy: 'strict' }),
       readiness: parse<CandleReadiness | null>(row.readiness_json, null),
       excludedSymbols: parse<PipelineExcludedSymbol[]>(row.excluded_json, []),
       result: parse<WalkForwardBacktestResult | null>(row.result_json, null),

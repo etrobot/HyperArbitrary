@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 
 import {
   BAR_MS,
-  BARS_PER_DAY,
-  CANDLE_PAGE_LIMIT,
+  DAY_MS,
   HOUR_MS,
+  HYPERLIQUID_CANDLE_HISTORY_BARS,
   PORTFOLIO_STRATEGY_VERSION,
   RESEARCH_STRATEGY_VERSION,
+  RESULT_CACHE_NAMESPACE,
   TREND_CONFIG_VERSION,
 } from '../../../shared/constants.js';
 import type {
@@ -36,10 +37,10 @@ import type { ResearchRunTaskRepository } from '../repositories/runs.js';
 import { runInWorker } from './workerRunner.js';
 import { structuredLog } from '../util/structuredLog.js';
 import { FEATURE_ENGINE_VERSION } from '../frames/types.js';
+import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 import { AssetCtxArchiveProvider } from './assetCtxArchive.js';
 
-const DAY_MS = 24 * HOUR_MS;
-const RECENT_API_CUTOFF_MS = CANDLE_PAGE_LIMIT * BAR_MS;
+const RECENT_API_CUTOFF_MS = HYPERLIQUID_CANDLE_HISTORY_BARS * BAR_MS;
 const DEFAULT_MAX_SNAPSHOT_AGE_MS = DAY_MS;
 const DEFAULT_MAX_ARCHIVE_AGE_MS = 31 * DAY_MS;
 
@@ -87,6 +88,26 @@ function universeHash(source: string, decisionTime: number, symbols: string[], n
   return hash.digest('hex').slice(0, 24);
 }
 
+function isCurrentRollingResult(value: unknown, strategyVersion: string, dataCutoff: number, datasetVersion: string | null): value is Awaited<ReturnType<typeof runRollingResearch>> {
+  if (!value || typeof value !== 'object') return false;
+  const result = value as Partial<Awaited<ReturnType<typeof runRollingResearch>>>;
+  return result.rolling === true
+    && result.strategyVersion === strategyVersion
+    && result.dataCutoff === dataCutoff
+    && (result.datasetVersion ?? null) === datasetVersion
+    && Array.isArray(result.pairs)
+    && !!result.summary
+    && typeof result.summary.rankedCandidateCount === 'number';
+}
+
+function isCurrentWalkForwardResult(value: WalkForwardBacktestResult | null): boolean {
+  return !!value
+    && value.researchStrategyVersion === RESEARCH_STRATEGY_VERSION
+    && value.backtestStrategyVersion === PORTFOLIO_STRATEGY_VERSION
+    && value.featureEngineVersion === BACKTEST_FEATURE_ENGINE_VERSION
+    && value.trendConfigVersion === TREND_CONFIG_VERSION;
+}
+
 function normalizedRequest(input: WalkForwardBacktestRequest): WalkForwardBacktestRequest {
   if (!Number.isFinite(input.startTime) || !Number.isFinite(input.endTime) || input.endTime <= input.startTime) throw new Error('walk-forward 回测要求有效的 startTime < endTime');
   if (input.decisionTimeUtcHour !== 0 || input.rebalanceEveryDays !== 1) throw new Error('首版 walk-forward 只支持 UTC 00:00、每日更新');
@@ -96,8 +117,12 @@ function normalizedRequest(input: WalkForwardBacktestRequest): WalkForwardBackte
   if (input.marketUniverseMode === 'current_top50' && input.fallbackPolicy === 'best_available') throw new Error('current_top50 只能以 strict 运行，不能与历史来源混合');
   return {
     ...input,
+    // Persist the implementation namespace with the request.  A queued run
+    // from an earlier development iteration must not be resumed with today's
+    // scorer/backtest state machine.
+    engineVersion: PORTFOLIO_STRATEGY_VERSION,
     topPairsPerDay: Math.max(1, Math.min(50, Math.trunc(input.topPairsPerDay))),
-    marketUniverseMode: input.marketUniverseMode ?? 'candle_notional_24h',
+    marketUniverseMode: input.marketUniverseMode ?? 'daily_candle_notional',
     fallbackPolicy: input.fallbackPolicy ?? 'strict',
     maxArchiveAgeMs: input.maxArchiveAgeMs ?? DEFAULT_MAX_ARCHIVE_AGE_MS,
     maxSnapshotAgeMs: input.maxSnapshotAgeMs ?? DEFAULT_MAX_SNAPSHOT_AGE_MS,
@@ -122,20 +147,29 @@ export class WalkForwardManager {
   create(request: WalkForwardBacktestRequest): { id: string; status: string } {
     const normalized = normalizedRequest(request);
     const active = this.repository.latestActive();
-    if (active) return { id: active.id, status: active.status };
+    if (active) {
+      if (active.request.engineVersion === PORTFOLIO_STRATEGY_VERSION) return { id: active.id, status: active.status };
+      // Do not let an old queued/running run capture the new UI's start
+      // button.  It belongs to an obsolete implementation and is explicitly
+      // disposable during development.
+      this.repository.cancel(active.id);
+    }
     const id = this.repository.create(normalized);
     void this.execute(id, normalized);
     return { id, status: 'queued' };
   }
 
-  get(id: string): WalkForwardRunView | null { return this.repository.get(id); }
+  get(id: string): WalkForwardRunView | null {
+    const run = this.repository.get(id);
+    // A terminal result from an obsolete engine is not an auditable result for
+    // this UI.  Returning 404 also clears stale browser run ids naturally.
+    if (run?.result && !isCurrentWalkForwardResult(run.result)) return null;
+    return run;
+  }
   latestActive(): WalkForwardRunView | null { return this.repository.latestActive(); }
   latest(): WalkForwardRunView | null {
     const run = this.repository.latest();
-    if (run?.result && (
-      run.result.researchStrategyVersion !== RESEARCH_STRATEGY_VERSION
-      || run.result.backtestStrategyVersion !== PORTFOLIO_STRATEGY_VERSION
-    )) return null;
+    if (run?.result && !isCurrentWalkForwardResult(run.result)) return null;
     return run;
   }
   selections(id: string): DailyPairSelectionSnapshot[] { return this.repository.selections(id); }
@@ -149,6 +183,12 @@ export class WalkForwardManager {
   resume(): void {
     for (const run of this.repository.listActive()) {
       if (this.active.has(run.id)) continue;
+      if (run.request.engineVersion !== PORTFOLIO_STRATEGY_VERSION) {
+        // Development builds intentionally do not resume an old state
+        // machine.  Mark it cancelled so it cannot block a fresh run.
+        this.repository.cancel(run.id);
+        continue;
+      }
       void this.execute(run.id, run.request);
     }
   }
@@ -177,7 +217,7 @@ export class WalkForwardManager {
       hash: universeHash(source, decisionTime, [], {}),
       status,
       fallbackReason: null,
-      estimated: source === 'candle_notional_24h',
+      estimated: source === 'daily_candle_notional',
       warnings: [warning],
       warning,
       ...extra,
@@ -230,21 +270,21 @@ export class WalkForwardManager {
       return fromRows({ requested: request.marketUniverseMode, actual: 'recorded_snapshot', symbols, notionals, capturedAt: found.capturedAt, ageMs: found.ageMs, coverageRatio: symbols.length / 50, estimated: false, warning: symbols.length < 2 ? '历史快照中少于两个排行市场' : undefined });
     };
 
-    const candleUniverse = (): DailyMarketUniverseSnapshot => {
-      const knownSymbols = this.history.knownSymbolsAtOrBefore(decisionTime);
-      if (!knownSymbols.length) return unavailable('candle_notional_24h', 'unavailable', '数据库没有已知历史市场，无法重建 candle_notional_24h 市场池');
-      const rows = this.history.candleNotional24h(decisionTime, 50);
-      if (rows.length < 2) return unavailable('candle_notional_24h', 'unavailable', `没有至少两个拥有完整前 ${BARS_PER_DAY} 根已收盘 5m K 线的市场`);
+    const dailyCandleUniverse = (): DailyMarketUniverseSnapshot => {
+      const knownSymbols = this.history.knownDailySymbolsAtOrBefore(decisionTime);
+      if (!knownSymbols.length) return unavailable('daily_candle_notional', 'unavailable', '数据库没有决策日前已收盘的独立日 K，无法重建每日市场池');
+      const rows = this.history.dailyCandleNotional(decisionTime, 50);
+      if (rows.length < 2) return unavailable('daily_candle_notional', 'unavailable', '前一个完整 UTC 日少于两个拥有日 K 的市场');
       const symbols = rows.map((row) => row.symbol);
       const notionals = Object.fromEntries(rows.map((row) => [row.symbol, row.estimatedNotional]));
       const coverage = rows.length / Math.max(1, Math.min(50, knownSymbols.length));
-      return fromRows({ requested: request.marketUniverseMode, actual: 'candle_notional_24h', symbols, notionals, capturedAt: null, ageMs: null, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由已收盘 5m candle 重建，不是历史 dayNtlVlm' });
+      return fromRows({ requested: request.marketUniverseMode, actual: 'daily_candle_notional', symbols, notionals, capturedAt: decisionTime - 1, ageMs: 1, coverageRatio: coverage, estimated: true, warning: 'estimatedNotionalVolume：由前一个完整 UTC 日的 1d OHLCV 估算，不是官方滚动 dayNtlVlm' });
     };
 
     const officialUniverse = async (): Promise<DailyMarketUniverseSnapshot> => {
-      // Hyperliquid exposes the recent 5000 5m bars directly. Keep the
-      // multi-gigabyte mirror lazy and use those bars for the recent window.
-      if (decisionTime >= utcDayStart(Date.now() - RECENT_API_CUTOFF_MS)) return candleUniverse();
+      // 最近窗口直接使用官方 1d candle；更早历史才读取体积较大的
+      // asset-context archive，以保留官方 dayNtlVlm 来源语义。
+      if (decisionTime >= utcDayStart(Date.now() - RECENT_API_CUTOFF_MS)) return dailyCandleUniverse();
       const archive = await this.archive.universeAtOrBefore(decisionTime, 50, request.maxArchiveAgeMs ?? DEFAULT_MAX_ARCHIVE_AGE_MS);
       if (archive.status === 'invalid') return unavailable('official_asset_ctx_archive', 'invalid', archive.warning ?? '历史市场归档格式无效', { fallbackReason: archive.failureKind ?? 'invalid_archive' });
       if (archive.status !== 'ready') {
@@ -267,11 +307,11 @@ export class WalkForwardManager {
         }
         return result;
       }
-      return candleUniverse();
+      return dailyCandleUniverse();
     };
 
     const order: MarketUniverseMode[] = request.fallbackPolicy === 'best_available'
-      ? ['official_asset_ctx_archive', 'recorded_snapshot', 'candle_notional_24h']
+      ? ['official_asset_ctx_archive', 'recorded_snapshot', 'daily_candle_notional']
       : [requested];
     let firstFailure: DailyMarketUniverseSnapshot | null = null;
     const failureReasons: string[] = [];
@@ -335,7 +375,12 @@ export class WalkForwardManager {
     const warnings: string[] = [];
     const excludedSymbols = readiness.symbols.filter((item) => !(item.enoughBars && item.fresh));
     if (excludedSymbols.length) warnings.push(`行情门槛排除 ${excludedSymbols.length} 个市场（requiredBars=${requiredBars}）；这些市场不进入配对研究`);
-    if (readySymbols.length < 2) return empty('unavailable', [...warnings, '历史行情覆盖不足：ready 市场少于 2 个'], { readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length });
+    if (readySymbols.length < 2) {
+      if (requiredBars > HYPERLIQUID_CANDLE_HISTORY_BARS) {
+        warnings.push(`当前滚动配置需要 ${requiredBars} 根 5m K 线，但官方 candleSnapshot 只提供最近 ${HYPERLIQUID_CANDLE_HISTORY_BARS} 根；只有本地持续积累到足够历史后才能运行该配置`);
+      }
+      return empty('unavailable', [...warnings, '历史行情覆盖不足：ready 市场少于 2 个，未执行当日滚动评分'], { readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length });
+    }
     const grouped = groupCandles(bars);
     const series: ResearchSeries[] = readySymbols.map((symbol) => ({ symbol, bars: grouped.get(symbol) ?? [] }));
     const coverage = computeCoverage({ rows: bars.map((bar) => ({ symbol: bar.symbol, timestamp: bar.timestamp, closeTimestamp: bar.closeTimestamp })), symbols: readySymbols, requestedStart: researchStart, requestedEnd: decisionTime });
@@ -343,6 +388,7 @@ export class WalkForwardManager {
     const strategyVersion = RESEARCH_STRATEGY_VERSION;
     const cacheKey = JSON.stringify({
       operation: 'walkForwardDailyResearch',
+      cacheNamespace: RESULT_CACHE_NAMESPACE,
       decisionTime,
       marketUniverseId: universe.id,
       marketUniverseHash: universe.hash,
@@ -356,10 +402,10 @@ export class WalkForwardManager {
     });
     let researchRunId: string | null = null;
     let researchResult: Awaited<ReturnType<typeof runRollingResearch>>;
-    const cached = coverage.datasetVersion ? this.researchRuns.findByCacheKey(cacheKey) : null;
-    if (cached?.result) {
+    const cached = coverage.datasetVersion ? this.researchRuns.findByCacheKey(cacheKey, 'completed', strategyVersion) : null;
+    if (cached?.result && isCurrentRollingResult(cached.result, strategyVersion, decisionTime, coverage.datasetVersion)) {
       researchRunId = cached.id;
-      researchResult = cached.result as Awaited<ReturnType<typeof runRollingResearch>>;
+      researchResult = cached.result;
       structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_cache_hit', operation: 'walkForward', runId: runId, researchRunId, decisionTime, marketUniverseId: universe.id, researchCacheHit: true, dataCutoff: decisionTime });
     } else {
       researchRunId = this.researchRuns.create({ config: { runId, decisionTime, universe, symbols: readySymbols, researchConfig, rollingOptions }, cacheKey, strategyVersion, datasetVersion: coverage.datasetVersion, dataCutoff: decisionTime });
@@ -388,7 +434,7 @@ export class WalkForwardManager {
     if (observationCount) warnings.push(`Top ${pairs.length} 中有 ${observationCount} 个配对尚未达到严格跨折统计确认；已保留连续评分与排序状态用于 walk-forward 回测`);
     structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'daily_research_completed', operation: 'walkForward', walkForwardRunId: runId, decisionTime, effectiveFrom: universe.effectiveFrom, marketUniverseId: universe.id, researchRunId, requestedSymbolCount: universe.symbols.length, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, hypothesisCount: researchResult.summary.hypothesisCount, fdrPassedCount: researchResult.summary.fdrPassedCount, permutationPassedCount: researchResult.summary.permutationPassedCount ?? 0, validationPassedCount: researchResult.summary.validationPassedCount ?? 0, symbolCount: researchResult.summary.symbolCount ?? readySymbols.length, pairCombinationCount: researchResult.summary.pairCombinationCount ?? readySymbols.length * Math.max(0, readySymbols.length - 1) / 2, pairAxisBuiltCount: researchResult.summary.pairAxisBuiltCount ?? 0, pairAxisRejectedByOverlap: researchResult.summary.pairAxisRejectedByOverlap ?? 0, pairAxisSampleMin: researchResult.summary.pairAxisSampleMin ?? 0, pairAxisSampleMedian: researchResult.summary.pairAxisSampleMedian ?? 0, pairAxisSampleMax: researchResult.summary.pairAxisSampleMax ?? 0, stableCandidateCount: researchResult.summary.stableCandidateCount ?? researchResult.pairs.length, selectedPairCount: pairs.length, dataCutoff: decisionTime });
     if (!pairs.length) {
-      return empty('empty', [...warnings, '研究完成但没有可评分配对：共同样本不足或 pair axis 为空'], { researchRunId, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, datasetVersion: coverage.datasetVersion });
+      return empty('empty', [...warnings, '当日滚动评分已执行，但没有具备共同样本的可评分配对（pair axis 为空）'], { researchRunId, readySymbolCount: readySymbols.length, excludedSymbolCount: universe.symbols.length - readySymbols.length, datasetVersion: coverage.datasetVersion });
     }
     const selected = pairs.map((pair, index) => ({
       selectionId: `${runId}:${decisionTime}:${pair.pairId}`,
@@ -450,21 +496,27 @@ export class WalkForwardManager {
       let readiness: CandleReadiness | null = null;
       let excludedSymbols: PipelineExcludedSymbol[] = [];
       let backfillSummary: IngestSummary | null = null;
-      if (request.backfill !== false && (request.marketUniverseMode === 'official_asset_ctx_archive' || request.marketUniverseMode === 'recorded_snapshot')) {
-        // Archive/snapshot symbols are the historical universe itself; fetch
-        // them before as-of research instead of assuming today's markets table
-        // contains every symbol that was once listed.
-        const recentCutoff = utcDayStart(Date.now() - RECENT_API_CUTOFF_MS);
+      const needsDailyCandles = request.marketUniverseMode === 'daily_candle_notional'
+        || request.marketUniverseMode === 'official_asset_ctx_archive'
+        || request.fallbackPolicy === 'best_available';
+      if (request.backfill !== false && needsDailyCandles) {
+        const dailySymbols = this.markets.allKnownSymbols();
+        if (dailySymbols.length) {
+          this.repository.update(runId, { stage: 'data_readiness', progress: 0.01 });
+          const dailySummary = await this.ingest.backfillSymbols(dailySymbols, {
+            startTime: historyStart,
+            endTime: dataEndTime,
+            includeCandles: false,
+            includeDailyCandles: true,
+            includeFunding: false,
+          });
+          if (dailySummary.failed) warnings.push(`${dailySummary.failed} 个历史市场日 K 回补失败，相关决策日可能不可用`);
+        }
+      }
+      if (request.backfill !== false && request.marketUniverseMode !== 'current_top50') {
+        // 先用独立日 K / 历史快照冻结每日 Top 50，再只为这些市场下载高频 5m。
+        // 这样市场池发现无需全量下载每个市场的 5m 历史。
         for (const decisionTime of dates) {
-          if (request.marketUniverseMode === 'official_asset_ctx_archive' && decisionTime >= recentCutoff) {
-            // Recent universes are built after API backfill from the local DB;
-            // they must not force a download of the historical mirror.
-            for (const symbol of this.markets.allKnownSymbols()) {
-              symbolsToBackfill.add(symbol);
-              readinessSymbols.add(symbol);
-            }
-            continue;
-          }
           const universe = savedUniverses.get(decisionTime) ?? await this.buildUniverse(runId, decisionTime, request);
           plannedUniverses.set(decisionTime, universe);
           if (!savedUniverses.has(decisionTime)) this.repository.saveUniverse(runId, universe);
@@ -473,15 +525,6 @@ export class WalkForwardManager {
             readinessSymbols.add(symbol);
           }
         }
-      } else if (request.backfill !== false && request.marketUniverseMode !== 'current_top50') {
-        const knownSymbols = this.markets.allKnownSymbols();
-        for (const symbol of knownSymbols) readinessSymbols.add(symbol);
-        // 没有任何本地历史的当前/已下架市场不可能通过 requiredBars 校验。
-        // 首次空库仍保留全量回补能力；已有历史时跳过这类合约，避免新上市市场把
-        // 整个任务拖在无效的 API 请求上，它们会在 readiness 中明确显示为 excluded。
-        const locallyObserved = new Set(this.history.knownSymbolsAtOrBefore(dataEndTime));
-        const backfillSymbols = locallyObserved.size >= 2 ? knownSymbols.filter((symbol) => locallyObserved.has(symbol)) : knownSymbols;
-        for (const symbol of backfillSymbols) symbolsToBackfill.add(symbol);
       }
       if (request.backfill !== false && symbolsToBackfill.size) {
         const symbols = [...symbolsToBackfill];
@@ -500,7 +543,6 @@ export class WalkForwardManager {
             startTime: historyStart,
             endTime: dataEndTime,
             minimumBars: requiredBars,
-            ignorePreListingHistory: true,
             includeFunding: false,
             onSymbolCompleted: (_result, completed, total) => {
               if (completed < total && completed % readinessUpdateEvery !== 0) return;
@@ -553,7 +595,14 @@ export class WalkForwardManager {
         let selection: DailyPairSelectionSnapshot;
         try {
           selection = await this.researchDay({ runId, decisionTime, effectiveUntil, universe, request, requiredBars, signal });
-          this.repository.addEvent(runId, selection.status === 'ready' ? 'daily_research_completed' : selection.status === 'empty' ? 'daily_research_empty' : 'daily_research_failed', { decisionTime, effectiveFrom: selection.effectiveFrom, marketUniverseId: selection.marketUniverseId, researchRunId: selection.researchRunId, selectedPairCount: selection.pairs.length, readySymbolCount: selection.readySymbolCount ?? 0 });
+          const event = selection.status === 'ready'
+            ? 'daily_research_completed'
+            : selection.status === 'empty'
+              ? 'daily_research_empty'
+              : selection.status === 'unavailable'
+                ? 'daily_research_unavailable'
+                : 'daily_research_failed';
+          this.repository.addEvent(runId, event, { decisionTime, effectiveFrom: selection.effectiveFrom, marketUniverseId: selection.marketUniverseId, researchRunId: selection.researchRunId, selectedPairCount: selection.pairs.length, readySymbolCount: selection.readySymbolCount ?? 0 });
         } catch (error) {
           if (signal.aborted) throw error;
           const message = error instanceof Error ? error.message : String(error);
@@ -576,7 +625,6 @@ export class WalkForwardManager {
           endTime: dataEndTime,
           includeCandles: false,
           includeFunding: true,
-          ignorePreListingHistory: true,
         });
         if (fundingBackfill.failed) warnings.push(`${fundingBackfill.failed} 个入选市场 funding 回补失败；缺失小时按回测缺失口径处理`);
       }
@@ -600,11 +648,23 @@ export class WalkForwardManager {
       dynamicResult.backtestStrategyVersion = PORTFOLIO_STRATEGY_VERSION;
       dynamicResult.trendConfigVersion = TREND_CONFIG_VERSION;
       this.repository.updateVersions(runId, { datasetVersion: dynamicResult.datasetVersion, researchStrategyVersion: dynamicResult.researchStrategyVersion, backtestStrategyVersion: dynamicResult.backtestStrategyVersion, featureEngineVersion: dynamicResult.featureEngineVersion, trendConfigVersion: dynamicResult.trendConfigVersion });
+      const readyDays = schedule.filter((selection) => selection.status === 'ready').length;
+      const emptyDays = schedule.filter((selection) => selection.status === 'empty').length;
+      const unavailableDays = schedule.filter((selection) => selection.status === 'unavailable').length;
       const failedDays = schedule.filter((selection) => selection.status === 'failed').length;
       for (const universe of this.repository.universes(runId)) {
         for (const warning of universe.warnings) if (!warnings.includes(warning)) warnings.push(warning);
       }
-      this.repository.update(runId, { status: failedDays ? 'partial_failed' : 'completed', stage: 'completed', progress: 1, result: dynamicResult, warnings: [...warnings, ...dynamicResult.warnings] });
+      const noResearchRan = readyDays === 0 && emptyDays === 0;
+      const terminalError = noResearchRan
+        ? `所有 ${schedule.length} 个决策日均因市场池或 5m 历史覆盖不足而不可用，滚动评分未执行`
+        : null;
+      const status = noResearchRan
+        ? 'failed'
+        : failedDays || unavailableDays
+          ? 'partial_failed'
+          : 'completed';
+      this.repository.update(runId, { status, stage: 'completed', progress: 1, result: dynamicResult, warnings: [...warnings, ...dynamicResult.warnings], error: terminalError });
       this.repository.addEvent(runId, 'dynamic_backtest_completed', { selectedPairCount: schedule.reduce((sum, selection) => sum + selection.pairs.length, 0), tradeCount: dynamicResult.trades.length, failedDays });
       structuredLog({ level: 'info', module: 'walkForwardManager', stage: 'walk_forward_completed', operation: 'walkForward', walkForwardRunId: runId, durationMs: 0, selectedPairCount: dynamicResult.selectedPairCount, dataCutoff: dataEndTime });
     } catch (error) {

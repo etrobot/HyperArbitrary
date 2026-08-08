@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runResearch, runRollingResearch } from '../backend/src/research/engine.js';
+import { rollingContextBars, runResearch, runRollingResearch } from '../backend/src/research/engine.js';
 import { makeBars } from './helpers.js';
 
 function lagSeries(): { leader: number[]; follower: number[] } {
@@ -8,6 +8,11 @@ function lagSeries(): { leader: number[]; follower: number[] } {
   const follower = leader.map((_value, i) => i < 2 ? 0 : (leader[i - 2] ?? 0) * 0.9 + Math.sin(i * 1.9) * 0.0002);
   return { leader, follower };
 }
+
+test('三折滚动上下文只增加两次前推步长', () => {
+  assert.equal(rollingContextBars({ lookbackBars: 600 }, { folds: 3, rollStepBars: 60 }), 720);
+  assert.equal(rollingContextBars({ lookbackBars: 600 }, { folds: 1, rollStepBars: 60 }), 600);
+});
 
 test('滚动研究可恢复合成 lag-2 配对，并给出稳定性特征', () => {
   const { leader, follower } = lagSeries();

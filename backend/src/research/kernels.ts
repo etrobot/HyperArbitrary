@@ -57,7 +57,7 @@ function normalPValue(r: number, n: number): number {
 /**
  * Allocation-free pair×lag scan over a contiguous range. The two offsets are
  * explicit: x[t] is compared with y[t+lag], while synchronous correlation
- * uses x[t+lag] and y[t+lag], matching the legacy definition.
+ * uses x[t+lag] and y[t+lag] on the same comparison range.
  */
 export function evaluateTypedRange(
   x: Float64Array | number[],

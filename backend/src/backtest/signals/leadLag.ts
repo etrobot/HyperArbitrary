@@ -1,11 +1,11 @@
 /**
  * Lead-Lag 冲击信号、配对平仓判定与两腿配比。
  *
- * 回测引擎（`backtest/engine.ts`）和模拟交易（`services/paperTrading.ts`）
- * 都只调用这里的函数：Phase 6 验收要求两者使用同一信号模型，任何一侧把判定
- * 内联回自己的循环里，都会让「回测通过 → 模拟交易复现」这个链条失效。
+ * 静态组合、动态 walk-forward 和模拟交易都只调用这里的函数，确保三条路径
+ * 使用同一套信号、持仓周期和止盈止损语义。
  */
 import {
+  BAR_MS,
   MAX_AUTO_HOLD_BARS,
   MIN_AUTO_HOLD_BARS,
   SIGNAL_MIN_VOLATILITY_SAMPLES,
@@ -42,6 +42,22 @@ function standardDeviation(values: ArrayLike<number>): number {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * 入场发生在 entryTimestamp 对应 bar 的开盘，退出判定使用当前 bar 的收盘价。
+ * 因此入场 bar 收盘时已经完整持有 1 根；按时间差计算可避免全局时间轴缺口
+ * 把真实持仓时长压缩成“观察到的 bar 数”。
+ */
+export function heldBarsAtBarClose(entryTimestamp: number, barTimestamp: number): number {
+  const elapsedToClose = barTimestamp + BAR_MS - entryTimestamp;
+  if (!Number.isFinite(elapsedToClose) || elapsedToClose <= 0) return 0;
+  return Math.floor(elapsedToClose / BAR_MS);
+}
+
+/** Candle timestamp 是 bar 开始时间；收盘成交记在下一根 5m 边界。 */
+export function barCloseBoundaryTimestamp(barTimestamp: number): number {
+  return barTimestamp + BAR_MS;
 }
 
 /** 关系符号决定 follower 腿方向；leader 腿始终相反，两腿净额化后接近 beta 中性。 */

@@ -74,7 +74,7 @@ function parseNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** CSV parser retained for small legacy fixtures and archive-format tests. */
+/** CSV parser used by archive-format validation and compact fixtures. */
 function parseCsvRows(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];

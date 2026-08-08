@@ -5,7 +5,7 @@ import { runPortfolioBacktest } from '../backend/src/backtest/portfolioEngine.js
 import { buildBacktestContext } from '../backend/src/backtest/context.js';
 import { BAR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
 
-const GOLDEN_HASH = '72b021778960fc32c0d41a67d3f057d6958f089a07441fc9fecc567db69300a9';
+const GOLDEN_HASH = '6afba96ed564e1a93186ed59e475cf0b144c015fbeb11d0b3f2abb7c9c55e4c0';
 
 test('组合回测交易序列与权益曲线保持 golden 一致', () => {
   const leaderReturns = Array.from({ length: 400 }, (_, i) => Math.sin(i * 0.61) * 0.01 + Math.sin(i * 0.17) * 0.003);

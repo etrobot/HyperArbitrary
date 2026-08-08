@@ -16,7 +16,7 @@ import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { OptimizationRunRepository } from '../repositories/optimizations.js';
 import { runInWorker } from './workerRunner.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
-import { TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { RESULT_CACHE_NAMESPACE, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
 import { structuredLog } from '../util/structuredLog.js';
 
 export interface OptimizationManagerJob {
@@ -42,6 +42,7 @@ export class OptimizationManager {
   /** 命中已完成缓存则直接返回，否则排队执行。 */
   async run(job: OptimizationManagerJob): Promise<string> {
     const cacheKey = job.cacheKey ?? JSON.stringify({
+      cacheNamespace: RESULT_CACHE_NAMESPACE,
       operation: 'optimization',
       pairs: job.pairs.map((pair) => pair.pairId).sort(),
       symbols: job.series.map((series) => series.symbol).sort(),
@@ -54,7 +55,7 @@ export class OptimizationManager {
       featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION,
       trendConfigVersion: TREND_CONFIG_VERSION,
     });
-    const cached = job.datasetVersion && cacheKey ? this.repository.findByCacheKey(cacheKey) : null;
+    const cached = job.datasetVersion && cacheKey ? this.repository.findByCacheKey(cacheKey, job.strategyVersion) : null;
     if (cached) {
       structuredLog({ level: 'info', module: 'optimizationManager', stage: 'cache_hit', operation: 'optimization', runId: cached.id, datasetVersion: job.datasetVersion, dataCutoff: job.dataCutoff, strategyVersion: job.strategyVersion, cacheHit: true });
       return cached.id;

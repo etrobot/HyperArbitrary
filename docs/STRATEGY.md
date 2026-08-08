@@ -2,7 +2,7 @@
 
 ## 1. 研究范围
 
-研究对象是 Hyperliquid 永续合约。标准研究使用单次 `metaAndAssetCtxs` 快照中按 `dayNtlVlm` 排序的 Top 50；动态 walk-forward 在每个决策时点使用此前 24 小时的已收盘 5m candle 估算名义成交额，并且只接受恰好 288 根完整 bar 的标的。
+研究对象是 Hyperliquid 永续合约。标准研究使用单次 `metaAndAssetCtxs` 快照中按 `dayNtlVlm` 排序的 Top 50；动态 walk-forward 在每个 UTC 00:00 决策时点使用前一个完整 UTC 日的独立 1d candle 估算名义成交额，并按估算值重建当日 Top 50。
 
 - 排除已下架合约；实际不足 50 个时按可用数量运行。
 - 研究入口不再用成交额门槛或 impact spread 提前缩小 Top 50。
@@ -12,14 +12,14 @@
 ## 2. 时间粒度与默认窗口
 
 - 主 candle 周期：5m，即每小时 12 根、每天 288 根。
-- 默认研究回看：8640 根，等于 30 天。
+- 默认研究回看：2016 根，等于 7 天。
 - 默认最大 lag：72 根，等于 6 小时。
-- 默认最小共同样本：2880 根，等于 10 天。
-- 默认滚动验证：3 folds；默认前推步长 4032 根，等于 14 天。
+- 默认最小共同样本：864 根，等于 3 天。
+- 默认滚动验证：3 folds；默认前推步长 288 根，等于 1 天。三折上下文为 `lookback + 2 * rollStep`，即 2592 根，再加 lag/验证缓冲约 2664 根。
 - 最小验证样本：144 根，等于 12 小时。
 - funding 仍按 UTC 整点逐小时结算，不会因 5m 评估而每小时重复计提十二次。
 
-所有配置字段都以 bar 数保存，展示层再换算为分钟或小时。研究截止时间必须落在已收盘 bar 边界，任何 `dataCutoff` 之后的数据都不可进入研究、选池或回测。
+所有配置字段都以 bar 数保存，展示层再换算为分钟或小时。Hyperliquid 官方 5m candle 只提供最近 5000 根，因此默认窗口保持在该上限内；本地持续采集足够历史后可显式扩大配置。研究截止时间必须落在已收盘 bar 边界，任何 `dataCutoff` 之后的数据都不可进入研究、选池或回测。
 
 ## 3. 无序组合与方向推断
 
@@ -102,6 +102,8 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 ## 7. 回测与 Paper Trading
 
 - 每根 5m bar 先平仓、再处理上一根 bar 形成并在本 bar 待成交的开仓意图。
+- 入场 bar 的收盘计作第 1 根持仓 bar；退出时间记在触发 bar 的收盘边界，`heldBars` 按真实 5m 时间差计算。
+- 下一根 bar 必须与信号 bar 严格相邻；遇到行情缺口时不把旧信号延迟到缺口后成交。
 - 同一配对持仓期间不得重复开仓；同一标的跨配对按净名义敞口限制。
 - 静态回测使用请求中的配对集合；动态回测只在 selection 的 `effectiveFrom` 之后使用该日排名。
 - 回测按下一根 5m bar 的可成交价格和双边 taker 手续费记账。历史没有可重建的 `impactPxs`，不会伪造历史盘口滑点。
@@ -130,6 +132,6 @@ stopLoss   = k_sl * sigma_spread * sqrt(maxHoldBars)
 
 当前核心版本：
 
-- `lead-lag-research-v6-5m-fft-unordered-adaptive-folds`
-- `lead-lag-portfolio-v7-5m-ranked-selection`
+- `lead-lag-research-v8-5m-daily-rolling-score`
+- `lead-lag-portfolio-v11-5m-daily-score-topk`
 - `trend-5m-v2`

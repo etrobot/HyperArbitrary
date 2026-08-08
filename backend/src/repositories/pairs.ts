@@ -54,10 +54,16 @@ export class ResearchRunRepository {
     if (!row) return null;
     if (maxAgeMs !== undefined && Date.now() - row.created_at > maxAgeMs) return null;
     try {
+      const parsed = JSON.parse(row.result_json) as ResearchResult | RollingResearchResult;
+      // Do not trust only the row metadata: old databases can contain a
+      // result whose JSON was written by a different engine revision.
+      if (strategyVersion && parsed.strategyVersion !== strategyVersion) return null;
+      if (datasetVersion !== null && (parsed.datasetVersion ?? null) !== datasetVersion) return null;
+      if (dataCutoff !== null && (parsed.dataCutoff ?? null) !== dataCutoff) return null;
       return {
         id: row.id,
         createdAt: row.created_at,
-        result: JSON.parse(row.result_json) as ResearchResult | RollingResearchResult,
+        result: parsed,
       };
     } catch {
       // 结果 JSON 损坏时当作没有缓存，让调用方重新扫描。

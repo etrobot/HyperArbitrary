@@ -38,7 +38,7 @@ hypothesisCount per fold = C(N,2) * 2 * maxLagBars
 - 每个 symbol 先独立计算连续 log return。
 - 每个 `{A,B}` 只保留双方都有效的共同时间戳。
 - 任何 5m 缺口都会切断连续收益段，不跨缺口构造长收益。
-- 所有正式读取过滤 `candles.interval = '5m'`。
+- 所有正式 candle 读取都来自当前 5m `candles` 表；1d 市场池数据来自独立 `daily_candles` 表。
 - `dataCutoff` 之后或尚未收盘的 bar 不进入矩阵。
 
 `MarketFrame` 使用 Polars 完成排序、pivot、收益和 rolling 特征，交易撮合、仓位与权益仍由 TypeScript 状态机处理。
@@ -146,14 +146,14 @@ closedTradeCount
 - 不含 BTC 的市场池可以恢复注入的 Lead-Lag。
 - 修改或删除 BTC 数据不改变其他两腿的 pair-local 结果。
 - 同一 `{A,B}` 不出现反向重复行。
-- 所有生产 candle 查询均强制只返回 5m。
-- 24 小时成交额必须有完整 288 根 5m bar。
+- 研究、信号与交易的生产 candle 查询均只返回 5m；每日市场池单独读取 `daily_candles` 的 1d 数据。
+- 每日市场池只读取决策点前一个完整 UTC 日的独立 1d bar。
 - 十二根 5m bar 内 funding 只结算一次。
 - 静态、动态、Paper 和 worker 测试及两份 TypeScript typecheck 全部通过。
 
 当前版本：
 
 ```text
-lead-lag-research-v6-5m-fft-unordered-adaptive-folds
-lead-lag-portfolio-v7-5m-ranked-selection
+lead-lag-research-v8-5m-daily-rolling-score
+lead-lag-portfolio-v11-5m-daily-score-topk
 ```

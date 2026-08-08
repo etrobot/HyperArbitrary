@@ -177,50 +177,6 @@ export interface ResearchResult {
   cacheHit?: boolean;
 }
 
-export interface BacktestConfig {
-  initialCapital: number;
-  feeRate: number;
-  maxPositions: number;
-  positionPct: number;
-  signalZ: number;
-  maxHoldBars: number | null;
-  takeProfitPct: number;
-  stopLossPct: number;
-}
-
-export interface BacktestTrade {
-  pairId: string;
-  entryTimestamp: number;
-  exitTimestamp: number;
-  leader: string;
-  follower: string;
-  side: 'long_follower' | 'short_follower';
-  exitReason: 'take_profit' | 'stop_loss' | 'timeout' | 'end_of_data';
-  pnl: number;
-  fees: number;
-  funding: number;
-  returnPct: number;
-}
-
-export interface BacktestMetrics {
-  initialCapital: number;
-  finalCapital: number;
-  totalReturnPct: number;
-  annualizedReturnPct: number;
-  maxDrawdownPct: number;
-  sharpe: number | null;
-  winRate: number | null;
-  profitFactor: number | null;
-  tradeCount: number;
-}
-
-export interface BacktestResult {
-  config: BacktestConfig;
-  metrics: BacktestMetrics;
-  equity: Array<{ timestamp: number; equity: number }>;
-  trades: BacktestTrade[];
-}
-
 export interface MarketRankingSnapshot {
   id: string;
   capturedAt: string;
@@ -235,7 +191,7 @@ export interface MarketRankingSnapshot {
 // 模拟交易
 // ---------------------------------------------------------------------------
 
-/** 配对方向：以 follower 腿的方向命名，与回测的 BacktestTrade.side 同口径 */
+/** 配对方向：以 follower 腿的方向命名，与组合回测逐笔交易的 side 同口径。 */
 export type PaperPositionSide = 'long_follower' | 'short_follower';
 
 export type PaperExitReason =
@@ -605,8 +561,10 @@ export type ExitReason =
 
 export interface PortfolioTrade {
   pairId: string;
+  /** 下一根 5m bar 的开盘边界。 */
   entryTimestamp: number;
   entryIndex: number;
+  /** 触发退出的 5m bar 收盘边界。 */
   exitTimestamp: number;
   exitIndex: number;
   leader: string;
@@ -622,6 +580,7 @@ export interface PortfolioTrade {
   funding: number;
   slippage: number;
   returnPct: number;
+  /** 按真实 5m 时间差计算；行情缺口不会压缩该数值。 */
   heldBars: number;
   lagBars: number;
   /** 动态每日排行回测的审计归因；静态回测为空。 */
@@ -736,7 +695,11 @@ export interface PortfolioBacktestResult {
 // 历史每日动态配对选择回测
 // ---------------------------------------------------------------------------
 
-export type MarketUniverseMode = 'official_asset_ctx_archive' | 'recorded_snapshot' | 'candle_notional_24h' | 'current_top50';
+export type MarketUniverseMode =
+  | 'official_asset_ctx_archive'
+  | 'recorded_snapshot'
+  | 'daily_candle_notional'
+  | 'current_top50';
 export type MarketUniverseFallbackPolicy = 'strict' | 'best_available';
 export type MarketUniverseStatus = 'ready' | 'degraded' | 'unavailable' | 'invalid';
 export type DailySelectionStatus = 'ready' | 'empty' | 'unavailable' | 'failed';
@@ -836,9 +799,13 @@ export interface WalkForwardBacktestRequest {
     minFoldsRatio?: number;
     trend?: boolean;
     seed?: number;
+    /** Internal persisted-run namespace; set by the current manager. */
+    strategyVersion?: string;
   };
   backtestConfig?: Partial<PortfolioBacktestConfig>;
   backfill?: boolean;
+  /** Internal persisted-run namespace; set by the current manager. */
+  engineVersion?: string;
 }
 
 export interface WalkForwardDailySelectionStats {
@@ -1002,6 +969,8 @@ export interface PipelineRunRequest {
     minFoldsRatio?: number;
     trend?: boolean;
     seed?: number;
+    /** Internal persisted-run namespace; set by the current manager. */
+    strategyVersion?: string;
   };
   backtestConfig?: Partial<PortfolioBacktestConfig>;
   runPortfolioBacktest?: boolean;
@@ -1119,6 +1088,7 @@ export interface OptimizationResult {
 export interface BackfillSymbolResult {
   symbol: string;
   candles: number;
+  dailyCandles: number;
   funding: number;
   error?: string;
 }
@@ -1128,6 +1098,7 @@ export interface BackfillSummary {
   completed: number;
   failed: number;
   candlesSaved: number;
+  dailyCandlesSaved: number;
   fundingSaved: number;
   days: number;
   startTime: number;

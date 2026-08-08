@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 15;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -73,7 +73,6 @@ export const SCHEMA_SQL = `
     symbol TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     close_timestamp INTEGER NOT NULL,
-    interval TEXT NOT NULL DEFAULT '5m',
     open REAL NOT NULL,
     high REAL NOT NULL,
     low REAL NOT NULL,
@@ -81,7 +80,22 @@ export const SCHEMA_SQL = `
     volume REAL NOT NULL,
     estimated_notional_volume REAL NOT NULL,
     source TEXT NOT NULL DEFAULT 'hyperliquid-candle',
-    PRIMARY KEY (symbol, timestamp, interval)
+    PRIMARY KEY (symbol, timestamp)
+  );
+
+  -- 日 K 独立保存，避免把市场池排名数据与 5m 研究/交易 bar 混在同一表。
+  CREATE TABLE IF NOT EXISTS daily_candles (
+    symbol TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    close_timestamp INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume REAL NOT NULL,
+    estimated_notional_volume REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'hyperliquid-candle-1d',
+    PRIMARY KEY (symbol, timestamp)
   );
 
   CREATE TABLE IF NOT EXISTS funding_rates (
@@ -93,7 +107,7 @@ export const SCHEMA_SQL = `
   );
 
   CREATE INDEX IF NOT EXISTS candles_symbol_time_idx ON candles(symbol, timestamp);
-  CREATE INDEX IF NOT EXISTS candles_interval_symbol_time_idx ON candles(interval, symbol, timestamp);
+  CREATE INDEX IF NOT EXISTS daily_candles_time_symbol_idx ON daily_candles(timestamp, symbol);
   CREATE INDEX IF NOT EXISTS funding_symbol_time_idx ON funding_rates(symbol, timestamp);
 
   CREATE TABLE IF NOT EXISTS research_runs (

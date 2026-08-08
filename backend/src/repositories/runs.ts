@@ -1,9 +1,8 @@
 /**
  * 研究 / 回测运行的任务语义持久化（§3.2 缺口 3 / §11）。
  *
- * 相比旧的 `research_runs`（只有 config + result），这里补齐 status、progress、
- * dataset/strategy version、cache_key 与失败信息，并支持按配置键命中持久化结果，
- * 使重复回测不会重跑。
+ * 保存 status、progress、dataset/strategy version、cache_key 与失败信息，
+ * 并支持按当前配置键命中持久化结果。
  */
 import { randomUUID } from 'node:crypto';
 import type { DatabaseClient } from '../db/client.js';
@@ -95,8 +94,13 @@ export class ResearchRunTaskRepository {
   }
 
   /** 按配置键命中：同一配置 + 版本已完成的结果直接复用（用于研究 TTL 缓存与幂等）。 */
-  findByCacheKey(cacheKey: string, status: RunStatus = 'completed'): RunTask | null {
-    const row = this.database.db.prepare('SELECT * FROM research_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, status) as TaskRow | undefined;
+  findByCacheKey(cacheKey: string, status: RunStatus = 'completed', strategyVersion?: string | null): RunTask | null {
+    const row = this.database.db.prepare(`
+      SELECT * FROM research_runs
+      WHERE cache_key = ? AND status = ?
+        AND (? IS NULL OR strategy_version = ?)
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cacheKey, status, strategyVersion ?? null, strategyVersion ?? null) as TaskRow | undefined;
     return row ? toTask(row) : null;
   }
 
@@ -112,7 +116,8 @@ export class ResearchRunTaskRepository {
       const row = query.get(strategyVersion ?? null, strategyVersion ?? null, offset) as TaskRow | undefined;
       if (!row) return null;
       const task = toTask(row);
-      if (task.result !== null && task.result !== undefined) return task;
+      if (task.result !== null && task.result !== undefined
+        && (!strategyVersion || (typeof task.result === 'object' && task.result !== null && (task.result as { strategyVersion?: unknown }).strategyVersion === strategyVersion))) return task;
     }
   }
 
@@ -149,8 +154,13 @@ export class BacktestRunTaskRepository {
     return row ? toTask(row) : null;
   }
 
-  findByCacheKey(cacheKey: string): RunTask | null {
-    const row = this.database.db.prepare('SELECT * FROM backtest_runs WHERE cache_key = ? AND status = ? ORDER BY created_at DESC LIMIT 1').get(cacheKey, 'completed') as TaskRow | undefined;
+  findByCacheKey(cacheKey: string, strategyVersion?: string | null): RunTask | null {
+    const row = this.database.db.prepare(`
+      SELECT * FROM backtest_runs
+      WHERE cache_key = ? AND status = 'completed'
+        AND (? IS NULL OR strategy_version = ?)
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cacheKey, strategyVersion ?? null, strategyVersion ?? null) as TaskRow | undefined;
     return row ? toTask(row) : null;
   }
 
@@ -166,7 +176,8 @@ export class BacktestRunTaskRepository {
       const row = query.get(strategyVersion ?? null, strategyVersion ?? null, offset) as TaskRow | undefined;
       if (!row) return null;
       const task = toTask(row);
-      if (task.result !== null && task.result !== undefined) return task;
+      if (task.result !== null && task.result !== undefined
+        && (!strategyVersion || (typeof task.result === 'object' && task.result !== null && (task.result as { strategyVersion?: unknown }).strategyVersion === strategyVersion))) return task;
     }
   }
 

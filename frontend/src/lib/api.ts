@@ -16,6 +16,7 @@ import type {
   PipelineRunRequest,
   PipelineRunView,
 } from '../../../shared/types';
+import { DEFAULT_BACKFILL_DAYS } from '../../../shared/constants';
 
 const API = '/api';
 export class ApiError extends Error {
@@ -32,7 +33,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 export const fetchMarkets = () => request<MarketRankingSnapshot>('/markets');
 export const fetchCandles = (symbol: string, hours = 72) => request<CandleBar[]>(`/data/candles?symbol=${encodeURIComponent(symbol)}&hours=${hours}`);
-export const createBackfillRun = (days = 210, symbols?: string[]) => request<BackfillRun>('/data/backfill/runs', { method: 'POST', body: JSON.stringify({ days, symbols }) });
+export const createBackfillRun = (days = DEFAULT_BACKFILL_DAYS, symbols?: string[]) => request<BackfillRun>('/data/backfill/runs', { method: 'POST', body: JSON.stringify({ days, symbols }) });
 export const fetchBackfillRun = (id: string) => request<BackfillRun>(`/data/backfill/runs/${id}`);
 export const cancelBackfillRun = (id: string) => request<{ id: string; status: string }>(`/data/backfill/runs/${id}/cancel`, { method: 'POST' });
 interface TaskResponse<T> { id: string; cacheHit?: boolean; status?: string; result?: T }

@@ -7,7 +7,7 @@ import type { BacktestSeries } from '../backtest/portfolioEngine.js';
 import { computeCoverage, inspectCandleReadiness } from '../services/dataCoverage.js';
 import { ResearchRunTaskRepository, BacktestRunTaskRepository } from '../repositories/runs.js';
 import type { MarketDataService } from '../services/marketData.js';
-import { PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
+import { DEFAULT_BACKFILL_DAYS, PORTFOLIO_STRATEGY_VERSION, RESEARCH_STRATEGY_VERSION, RESULT_CACHE_NAMESPACE, TREND_CONFIG_VERSION } from '../../../shared/constants.js';
 import { runInWorker } from '../services/workerRunner.js';
 import { BACKTEST_FEATURE_ENGINE_VERSION } from '../backtest/context.js';
 import { requiredBacktestBars } from '../backtest/requirements.js';
@@ -55,14 +55,14 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       if (symbols.length < 2) return response.status(400).json({ detail: '研究范围限定为成交额 Top 50，至少需要两个有效合约' });
       const config = { ...DEFAULT_RESEARCH_CONFIG, ...(body.config as Partial<ResearchConfig> | undefined) };
       const options = (body.options ?? {}) as RollingResearchOptions;
-      const days = body.days && typeof body.days === 'number' && body.days > 0 ? body.days : 210;
+      const days = body.days && typeof body.days === 'number' && body.days > 0 ? body.days : DEFAULT_BACKFILL_DAYS;
       const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - days * 24 * HOUR;
       // The worker performs rolling research. Readiness must cover the
       // complete requested rolling context, otherwise a symbol can pass the
       // check but disappear from the earliest fold.
       const requiredBars = requiredResearchBars(config, options);
       if (body.backfill !== false) {
-        await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, ignorePreListingHistory: true, includeFunding: false });
+        await ingest.backfillSymbols(symbols, { startTime, endTime, minimumBars: requiredBars, includeFunding: false });
       }
       const bars = history.candles(symbols, startTime, endTime);
       const readiness = inspectCandleReadiness({ bars, symbols, requiredBars, endTime });
@@ -74,8 +74,12 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
       const serializableSeries = series.map((s) => ({ symbol: s.symbol, bars: s.bars.map((b) => b.timestamp) }));
       const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })), symbols: readySymbols, requestedStart: startTime, requestedEnd: endTime });
       if (!researchRepo) return response.status(501).json({ detail: '研究任务仓库未装配' });
-      const strategyVersion = options.strategyVersion ?? RESEARCH_STRATEGY_VERSION;
+      // The public API has one active engine in this development line.  Do
+      // not let a caller select an obsolete strategy string and accidentally
+      // revive its persisted cache namespace.
+      const strategyVersion = RESEARCH_STRATEGY_VERSION;
       const cacheKey = JSON.stringify({
+        cacheNamespace: RESULT_CACHE_NAMESPACE,
         operation: 'rollingResearch',
         symbols: [...readySymbols].sort(),
         config,
@@ -86,7 +90,7 @@ export function createResearchRouter(history: MarketHistoryRepository, ingest: H
         featureEngineVersion: FEATURE_ENGINE_VERSION,
         trendConfigVersion: TREND_CONFIG_VERSION,
       });
-      const cached = coverage.datasetVersion ? researchRepo.findByCacheKey(cacheKey) : null;
+      const cached = coverage.datasetVersion ? researchRepo.findByCacheKey(cacheKey, 'completed', strategyVersion) : null;
       if (cached?.result) {
         structuredLog({ level: 'info', module: 'researchApi', stage: 'cache_hit', operation: 'rollingResearch', runId: cached.id, datasetVersion: cached.datasetVersion, dataCutoff: cached.dataCutoff, strategyVersion, cacheHit: true });
         return response.status(200).json({ id: cached.id, cacheHit: true, datasetVersion: cached.datasetVersion, dataCutoff: cached.dataCutoff, result: cached.result });
@@ -178,7 +182,7 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
       if (symbols.size < 2) return response.status(400).json({ detail: '组合回测至少需要两个合约的配对' });
       const symbolList = [...symbols];
       const endTime = typeof body.endTime === 'number' ? body.endTime : Date.now();
-      const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - 210 * 24 * 60 * 60 * 1000;
+      const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - DEFAULT_BACKFILL_DAYS * 24 * 60 * 60 * 1000;
       const config = (body.config ?? {}) as Partial<PortfolioBacktestConfig>;
       const requiredBars = requiredBacktestBars(pairs, config);
       if (body.backfill !== false) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: requiredBars });
@@ -190,10 +194,10 @@ export function createBacktestRouter(history: MarketHistoryRepository, ingest: H
       const format = (config as unknown as Record<string, unknown>);
       if (!backtestRepo) return response.status(501).json({ detail: '回测任务仓库未装配' });
       const coverage = computeCoverage({ rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })), symbols: symbolList, requestedStart: startTime, requestedEnd: endTime });
-      const strategyVersion = (format.strategyVersion as string | undefined) ?? PORTFOLIO_STRATEGY_VERSION;
+      const strategyVersion = PORTFOLIO_STRATEGY_VERSION;
       const datasetVersion = coverage.datasetVersion ?? (format.datasetVersion as string | null) ?? null;
-      const cacheKey = JSON.stringify({ operation: 'portfolioBacktest', pairs: pairs.map((p) => p.pairId).sort(), config, startTime, endTime, datasetVersion, dataCutoff: endTime, strategyVersion, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
-      const cached = datasetVersion ? backtestRepo.findByCacheKey(cacheKey) : null;
+      const cacheKey = JSON.stringify({ cacheNamespace: RESULT_CACHE_NAMESPACE, operation: 'portfolioBacktest', pairs: pairs.map((p) => p.pairId).sort(), config, startTime, endTime, datasetVersion, dataCutoff: endTime, strategyVersion, featureEngineVersion: BACKTEST_FEATURE_ENGINE_VERSION, trendConfigVersion: TREND_CONFIG_VERSION });
+      const cached = datasetVersion ? backtestRepo.findByCacheKey(cacheKey, strategyVersion) : null;
       if (cached?.result) {
         structuredLog({ level: 'info', module: 'backtestApi', stage: 'cache_hit', operation: 'portfolioBacktest', runId: cached.id, datasetVersion, dataCutoff: endTime, strategyVersion, cacheHit: true });
         return response.status(200).json({ id: cached.id, cacheHit: true, result: cached.result });

@@ -36,8 +36,10 @@ import type {
 } from '../../../shared/types.js';
 import { computePortfolioMetrics } from './metrics.js';
 import {
+  barCloseBoundaryTimestamp,
   evaluatePairExit,
   evaluateShockSignal,
+  heldBarsAtBarClose,
   pairGrossReturn,
   resolveMaxHoldBars,
   sidesForRelation,
@@ -325,12 +327,13 @@ export function runPortfolioBacktest(input: {
         followerPrice: cf,
         notional: pos.notional,
       });
+      const heldBars = heldBarsAtBarClose(pos.entryTimestamp, timestamp);
       const { reason } = evaluatePairExit({
         grossReturn,
         funding: pos.funding,
         entryFee: pos.entryFee,
         notional: pos.notional,
-        heldBars: p - pos.entryGlobalIndex,
+        heldBars,
         takeProfitPct: pos.pair.takeProfit,
         stopLossPct: pos.pair.stopLoss,
         maxHoldBars: pos.pair.maxHold,
@@ -341,12 +344,11 @@ export function runPortfolioBacktest(input: {
         const pnl = pos.notional * grossReturn + pos.funding - exitFee - exitSlippage;
         cash += pos.margin + pnl;
         const exitIndex = p;
-        const heldBars = p - pos.entryGlobalIndex;
         trades.push({
           pairId: pos.pair.pair.pairId,
           entryTimestamp: pos.entryTimestamp,
           entryIndex: pos.entryGlobalIndex,
-          exitTimestamp: timestamp,
+          exitTimestamp: barCloseBoundaryTimestamp(timestamp),
           exitIndex,
           leader: pos.pair.pair.leader,
           follower: pos.pair.pair.follower,
@@ -377,7 +379,9 @@ export function runPortfolioBacktest(input: {
     }
 
     // C. 开仓决策（信号用上一根 bar 数据，下一根 bar 成交）。
-    if (p < globalTimestamps.length - 1) {
+    const hasExactNextBar = p < globalTimestamps.length - 1
+      && at(globalTimestamps, p + 1) === timestamp + BAR_MS;
+    if (hasExactNextBar) {
       const equityNow = currentEquity(timestamp);
       const netExp = symbolNetExposure();
       const globalIndex = context.timestampIndex.get(timestamp);
@@ -452,6 +456,8 @@ export function runPortfolioBacktest(input: {
         netExp[runtime.leaderSymbolIndex] = netExp[runtime.leaderSymbolIndex]! + leaderNotional * runtime.leaderDirection;
         netExp[runtime.followerSymbolIndex] = netExp[runtime.followerSymbolIndex]! + followerNotional * runtime.followerDirection;
       }
+    } else if (p < globalTimestamps.length - 1) {
+      skipReasons.time_gap = (skipReasons.time_gap ?? 0) + 1;
     }
 
     // D. 标记权益。
@@ -494,11 +500,11 @@ export function runPortfolioBacktest(input: {
       cash += pos.margin + pnl;
       trades.push({
         pairId: pos.pair.pair.pairId, entryTimestamp: pos.entryTimestamp, entryIndex: pos.entryGlobalIndex,
-        exitTimestamp: lastTs, exitIndex: lastIdx, leader: pos.pair.pair.leader, follower: pos.pair.pair.follower,
+        exitTimestamp: barCloseBoundaryTimestamp(lastTs), exitIndex: lastIdx, leader: pos.pair.pair.leader, follower: pos.pair.pair.follower,
         side: pos.side, exitReason: 'end_of_data', entryNotional: pos.notional,
         leaderNotional: pos.leaderNotional, followerNotional: pos.followerNotional,
         pnl, fees: pos.entryFee + exitFee, funding: pos.funding, slippage: pos.entrySlippage + exitSlippage,
-        returnPct: pos.notional > 0 ? pnl / pos.notional * 100 : 0, heldBars: lastIdx - pos.entryGlobalIndex, lagBars: pos.lagBars,
+        returnPct: pos.notional > 0 ? pnl / pos.notional * 100 : 0, heldBars: heldBarsAtBarClose(pos.entryTimestamp, lastTs), lagBars: pos.lagBars,
       });
       exitReasons.end_of_data = (exitReasons.end_of_data ?? 0) + 1;
       const agg = pairAgg.get(pos.pair.pair.pairId) ?? { pairId: pos.pair.pair.pairId, tradeCount: 0, pnl: 0, fees: 0, funding: 0, returnPct: 0 };

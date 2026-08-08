@@ -60,9 +60,10 @@ npm run build      # 构建前端
 npm run build:api  # 构建后端到 dist-server
 npm start          # 运行构建后的后端
 npm run snapshot   # 采集市场与资产上下文快照
-npm run backfill            # 回补最新研究池的历史 K 线与 funding（默认 210 天）
-npm run backfill -- BTC ETH # 只回补指定合约（默认 210 天）
-npm run backfill -- --days 90  # 整个研究池回补 90 天
+npm run backfill                    # 回补当前 5m 可用窗口（默认 17 天）
+npm run backfill -- BTC ETH         # 只回补指定合约（默认 17 天）
+npm run backfill -- --days 7        # 整个研究池回补 7 天
+npm run backfill:daily              # 为全部已知市场单独回补日 K（默认 17 天）
 ```
 
 正式数据回补、研究和回测均使用异步 runs API。回补通过 `POST /api/data/backfill/runs` 创建任务，研究通过 `POST /api/research/runs`，回测通过 `POST /api/backtest/runs`；调用方轮询对应任务资源获取进度和结果。研究和回测启动前会检查每个标的已收盘 bar 数量与最新 bar 新鲜度，`backfill:false` 会严格跳过采集；回补后仍不达标时返回带逐标的 readiness 明细的 422。旧同步接口不做兼容，必要时可清理旧任务结果并重新采集数据。
@@ -104,13 +105,13 @@ docs/                  数据模型与策略说明
 
 Lead-Lag 研究和组合回测共享基于 `nodejs-polars` 构建的 `MarketFrame`：K 线先一次性 pivot 成 open/close 宽表，funding 按相同时间轴对齐，再生成收益率、有效性 mask 与回测上下文。列式数据准备由 Polars 完成；有状态的交易撮合、仓位和权益会计仍由 TypeScript 状态机执行。
 
-Candle API 单次最多返回 5000 根，回补向历史方向翻页；未收盘 bar 必须剔除。历史 funding 通过 `fundingHistory` 端点重建，不用当前值回填；原始时间的毫秒级抖动会归一到 UTC 小时桶后与 candle 对齐。历史 open interest 与 impact 价差无法重建，只有本项目开始采集之后的数据。
+Candle API 只提供最近 5000 根，不能通过请求更早的 `startTime` 翻页；未收盘 bar 必须剔除。`5m` K 线写入 `candles`，用于研究、信号与交易；`1d` K 线写入独立的 `daily_candles`，用于每日市场池排名。历史 funding 通过 `fundingHistory` 端点按返回时间向前分页，不用当前值回填；原始时间的毫秒级抖动会在写入时归一到 UTC 小时桶后与 candle 对齐。历史 open interest 与 impact 价差无法重建，只有本项目开始采集之后的数据。
 
-回补是增量且幂等的：candles 与 funding 分开检查已有数据，最新记录足够新时避免因市场较晚上市而重复拉取历史；最新数据过旧或不存在时，从边界分页并使用 upsert 写入。动态市场池阶段只为全量已知市场回补 candles，selection 冻结后才为实际入选标的补 funding，避免 Top 50 发现阶段下载数百个无关标的的资金费率。`GET /api/data/coverage` 按 5m 自然网格检查中间缺口并生成 `datasetVersion`。`candlesSaved` / `fundingSaved` 是写入（含 upsert 覆盖）的行数，不等于净新增行数。
+回补是增量且幂等的：5m candles、daily candles 与 funding 分开检查已有数据，只有窗口完整且最新 bar 足够新时才跳过；不会把本地最早一根记录猜成上市时间。动态市场池先为全量已知市场回补轻量日 K，冻结各决策日 Top 50 后，只为曾入选的市场回补 5m；selection 冻结后才为实际入选标的补 funding。`GET /api/data/coverage` 按 5m 自然网格检查中间缺口并生成 `datasetVersion`。`candlesSaved` / `dailyCandlesSaved` / `fundingSaved` 是写入（含 upsert 覆盖）的行数，不等于净新增行数。
 
-Hyperliquid Info API 按返回条数计权重。后端使用全局 1200 权重/分钟的令牌桶，为 candle/funding 分页预留不同权重；收到 `429` 时遵守 `Retry-After` 并退避重试。完整 210 天 Top 50 回补可能需要较长时间，但不会通过并发突发请求换取高失败率。
+Hyperliquid Info API 按返回条数计权重。后端使用全局 1200 权重/分钟的令牌桶，为 candle/funding 请求预留不同权重；收到 `429` 时遵守 `Retry-After` 并退避重试。官方 5m 数据只保留最近约 17 天，因此默认滚动回测使用 7 天交易区间 + 10 天研究预热；需要更长窗口时必须接入本地持续采集的数据。
 
-静态研究以当前成交额 Top 50 固定回溯，仍有幸存者偏差。动态 walk-forward 则在每个决策时点使用此前完整 288 根 5m bar 的估算成交额重建 as-of Top 50，并持久化每日 universe 与 selection 归因。
+静态研究以当前成交额 Top 50 固定回溯，仍有幸存者偏差。动态 walk-forward 则在每个 UTC 00:00 决策点读取前一个完整 UTC 日的独立日 K，以 `volume * (high + low + close) / 3` 估算日成交额、排序得到 as-of Top 50，并持久化每日 universe 与 selection 归因。该值不是官方滚动 `dayNtlVlm`。
 
 Lead-Lag 候选规模是 `C(N,2)`；每个组合内部扫描两个方向，因此每 fold 的统计假设数为 `C(N,2) * 2 * maxLagBars`。BH-FDR、置换检验和样本外验证形成 `validated/provisional/observed` 状态，但不会删除已经具备共同样本的连续评分候选。评分只表示历史统计关系，不代表因果关系，也不构成投资建议。
 
@@ -123,9 +124,9 @@ Lead-Lag 候选规模是 `C(N,2)`；每个组合内部扫描两个方向，因�
 
 ## 当前算法版本
 
-- 研究：`lead-lag-research-v6-5m-fft-unordered-adaptive-folds`
-- 组合回测：`lead-lag-portfolio-v7-5m-ranked-selection`
+- 研究：`lead-lag-research-v8-5m-daily-rolling-score`
+- 组合回测：`lead-lag-portfolio-v11-5m-daily-score-topk`
 - 趋势：`trend-5m-v2`
-- 数据库 schema：v13
+- 数据库 schema：v15
 
-实现与验收细节见 [策略说明](docs/STRATEGY.md)、[数据模型](docs/DATA_MODEL.md) 和 [研究与回测实现](docs/backtest_optimize.md)。正式入口均为异步 runs API，任务结果包含 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本，相同版本键可命中缓存。
+实现与验收细节见 [策略说明](docs/STRATEGY.md)、[数据模型](docs/DATA_MODEL.md) 和 [研究与回测实现](docs/backtest_optimize.md)。正式入口均为异步 runs API，任务结果包含 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本；当前开发命名空间为 `hyperarbitrary.v16`，旧命名空间/旧策略结果不会恢复或命中。

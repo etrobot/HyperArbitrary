@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { DAY_MS, DEFAULT_RESEARCH_DAYS } from '../../../shared/constants.js';
 
 import type { MarketUniverseFallbackPolicy, MarketUniverseMode, WalkForwardBacktestRequest } from '../../../shared/types.js';
 import type { WalkForwardManager } from '../services/walkForwardManager.js';
@@ -10,10 +11,10 @@ function bodyObject(value: unknown): Record<string, unknown> {
 function requestFromBody(body: Record<string, unknown>): WalkForwardBacktestRequest {
   const now = Date.now();
   const endTime = typeof body.endTime === 'number' ? body.endTime : now;
-  const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - 30 * 24 * 60 * 60 * 1000;
-  const marketUniverseMode: MarketUniverseMode = body.marketUniverseMode === 'official_asset_ctx_archive' || body.marketUniverseMode === 'recorded_snapshot' || body.marketUniverseMode === 'current_top50'
+  const startTime = typeof body.startTime === 'number' ? body.startTime : endTime - DEFAULT_RESEARCH_DAYS * DAY_MS;
+  const marketUniverseMode: MarketUniverseMode = body.marketUniverseMode === 'official_asset_ctx_archive' || body.marketUniverseMode === 'recorded_snapshot' || body.marketUniverseMode === 'current_top50' || body.marketUniverseMode === 'daily_candle_notional'
     ? body.marketUniverseMode
-    : 'candle_notional_24h';
+    : 'daily_candle_notional';
   const fallbackPolicy: MarketUniverseFallbackPolicy = body.fallbackPolicy === 'best_available' ? 'best_available' : 'strict';
   return {
     startTime,

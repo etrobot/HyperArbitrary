@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runPortfolioBacktest } from '../backend/src/backtest/portfolioEngine.js';
-import { HOUR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
+import { BAR, HOUR, lagPair, makeBars, makeFunding, syntheticPair } from './helpers.js';
 
 function leaderReturns(): number[] {
   return Array.from({ length: 400 }, (_, i) => Math.sin(i * 0.61) * 0.01 + Math.sin(i * 0.17) * 0.003);
@@ -36,6 +36,66 @@ test('组合回测：信号按下一根 bar 成交，多配对共享现金与权
   for (const trade of result.trades) {
     assert.ok(trade.entryTimestamp < trade.exitTimestamp);
   }
+});
+
+test('组合回测：maxHoldBars 精确表示从入场开盘到第 N 根 5m bar 收盘', () => {
+  const lr = leaderReturns().slice(0, 220);
+  const fr = lr.map((_value, index) => index < 2 ? 0 : (lr[index - 2] ?? 0) * 0.9);
+  const pair = syntheticPair('A', 'B', lr, fr, 2);
+  const result = runPortfolioBacktest({
+    pairs: [pair],
+    series: [{ symbol: 'A', bars: makeBars('A', lr) }, { symbol: 'B', bars: makeBars('B', fr) }],
+    config: {
+      feeRate: 0,
+      slippageBps: 0,
+      positionPct: 0.2,
+      maxPositions: 1,
+      maxSymbolExposurePct: 1,
+      grossNotionalPct: 2,
+      signalZ: 0.01,
+      maxHoldBars: 2,
+      takeProfitSigmaMult: 100_000,
+      stopLossSigmaMult: 100_000,
+      costFloorMultiple: 0,
+    },
+  });
+  const trade = result.trades.find((item) => item.exitReason === 'timeout');
+  assert.ok(trade);
+  assert.equal(trade.heldBars, 2);
+  assert.equal(trade.exitTimestamp - trade.entryTimestamp, 2 * BAR);
+});
+
+test('组合回测：时间轴缺口不压缩持仓时长，且信号不跨缺口延迟成交', () => {
+  const lr = leaderReturns().slice(0, 220);
+  const fr = lr.map((_value, index) => index < 2 ? 0 : (lr[index - 2] ?? 0) * 0.9);
+  const pair = syntheticPair('A', 'B', lr, fr, 2);
+  const keep = (_bar: unknown, index: number) => index < 147 || index >= 159;
+  const result = runPortfolioBacktest({
+    pairs: [pair],
+    series: [
+      { symbol: 'A', bars: makeBars('A', lr).filter(keep) },
+      { symbol: 'B', bars: makeBars('B', fr).filter(keep) },
+    ],
+    config: {
+      feeRate: 0,
+      slippageBps: 0,
+      positionPct: 0.2,
+      maxPositions: 1,
+      maxSymbolExposurePct: 1,
+      grossNotionalPct: 2,
+      signalZ: 0.01,
+      maxHoldBars: 2,
+      takeProfitSigmaMult: 100_000,
+      stopLossSigmaMult: 100_000,
+      costFloorMultiple: 0,
+    },
+  });
+  const trade = result.trades.find((item) => item.exitReason === 'timeout');
+  assert.ok(trade);
+  assert.equal(trade.heldBars, 14);
+  assert.equal(trade.exitTimestamp - trade.entryTimestamp, 14 * BAR);
+  assert.equal(result.skipReasons.time_gap, 1);
+  assert.equal(result.trades.length, 1, '缺口前信号不得排队到缺口后的下一条观测成交');
 });
 
 test('组合回测：单标的净敞口超限时记录 symbol_exposure 跳过', () => {

@@ -1,9 +1,8 @@
 import {
   BAR_MS,
-  BARS_PER_DAY,
-  CANDLE_PAGE_LIMIT,
+  DAY_MS,
   HOUR_MS,
-  HYPERLIQUID_CANDLE_INTERVAL,
+  HYPERLIQUID_DAILY_CANDLE_INTERVAL,
 } from '../../../shared/constants.js';
 import type { CandleBar, FundingBar } from '../../../shared/types.js';
 import type { DatabaseClient } from '../db/client.js';
@@ -41,6 +40,15 @@ export function parseCandle(symbol: string, raw: unknown): CandleBar | null {
   };
 }
 
+/** 日 K 必须严格对齐 UTC 自然日，避免非日线数据进入每日市场池。 */
+export function parseDailyCandle(symbol: string, raw: unknown): CandleBar | null {
+  const bar = parseCandle(symbol, raw);
+  if (!bar) return null;
+  if (bar.timestamp % DAY_MS !== 0) return null;
+  if (bar.closeTimestamp !== bar.timestamp + DAY_MS - 1) return null;
+  return bar;
+}
+
 export function parseFunding(symbol: string, raw: unknown): FundingBar | null {
   if (!raw || typeof raw !== 'object') return null;
   const row = raw as Record<string, unknown>;
@@ -60,24 +68,57 @@ export class MarketHistoryRepository {
     if (!rows.length) return 0;
     const statement = this.database.db.prepare(`
       INSERT INTO candles
-        (symbol, timestamp, close_timestamp, interval, open, high, low, close,
+        (symbol, timestamp, close_timestamp, open, high, low, close,
          volume, estimated_notional_volume)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(symbol, timestamp, interval) DO UPDATE SET
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(symbol, timestamp) DO UPDATE SET
         close_timestamp = excluded.close_timestamp, open = excluded.open,
         high = excluded.high, low = excluded.low, close = excluded.close,
         volume = excluded.volume, estimated_notional_volume = excluded.estimated_notional_volume
     `);
     return this.database.transaction(() => {
-      for (const row of rows) statement.run(row.symbol, row.timestamp, row.closeTimestamp, HYPERLIQUID_CANDLE_INTERVAL, row.open, row.high, row.low, row.close, row.volume, row.estimatedNotionalVolume);
+      for (const row of rows) statement.run(row.symbol, row.timestamp, row.closeTimestamp, row.open, row.high, row.low, row.close, row.volume, row.estimatedNotionalVolume);
+      return rows.length;
+    });
+  }
+
+  saveDailyCandles(rows: CandleBar[]): number {
+    if (!rows.length) return 0;
+    const statement = this.database.db.prepare(`
+      INSERT INTO daily_candles
+        (symbol, timestamp, close_timestamp, open, high, low, close, volume,
+         estimated_notional_volume)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(symbol, timestamp) DO UPDATE SET
+        close_timestamp = excluded.close_timestamp,
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        volume = excluded.volume,
+        estimated_notional_volume = excluded.estimated_notional_volume
+    `);
+    return this.database.transaction(() => {
+      for (const row of rows) {
+        statement.run(
+          row.symbol,
+          row.timestamp,
+          row.closeTimestamp,
+          row.open,
+          row.high,
+          row.low,
+          row.close,
+          row.volume,
+          row.estimatedNotionalVolume,
+        );
+      }
       return rows.length;
     });
   }
 
   saveFunding(rows: FundingBar[]): number {
     if (!rows.length) return 0;
-    // 旧数据可能带有几十毫秒的传输抖动；先统一到 UTC 小时桶，再写入，
-    // 避免同一 funding 观测以两个原始 timestamp 落库。
+    // API 时间可能带有几十毫秒的传输抖动；写入前统一到 UTC 小时桶。
     const buckets = new Map<string, { symbol: string; timestamp: number; sum: number; count: number }>();
     for (const row of rows) {
       const timestamp = Math.floor(row.timestamp / HOUR_MS) * HOUR_MS;
@@ -103,39 +144,58 @@ export class MarketHistoryRepository {
     return this.database.db.prepare(`
       SELECT symbol, timestamp, close_timestamp AS closeTimestamp, open, high, low, close,
              volume, estimated_notional_volume AS estimatedNotionalVolume
-      FROM candles WHERE interval = ? AND symbol IN (${placeholders}) AND timestamp >= ? AND timestamp < ?
+      FROM candles WHERE symbol IN (${placeholders}) AND timestamp >= ? AND timestamp < ?
       ORDER BY timestamp ASC, symbol ASC
-    `).all(HYPERLIQUID_CANDLE_INTERVAL, ...symbols, startTime, endTime) as unknown as CandleBar[];
+    `).all(...symbols, startTime, endTime) as unknown as CandleBar[];
+  }
+
+  dailyCandles(symbols: string[], startTime: number, endTime: number): CandleBar[] {
+    if (!symbols.length) return [];
+    const placeholders = symbols.map(() => '?').join(',');
+    return this.database.db.prepare(`
+      SELECT symbol, timestamp, close_timestamp AS closeTimestamp, open, high, low, close,
+             volume, estimated_notional_volume AS estimatedNotionalVolume
+      FROM daily_candles
+      WHERE symbol IN (${placeholders}) AND timestamp >= ? AND timestamp < ?
+      ORDER BY timestamp ASC, symbol ASC
+    `).all(...symbols, startTime, endTime) as unknown as CandleBar[];
   }
 
   /**
-   * 用已收盘 5m K 线重建 as-of 前 24 小时成交额。这个值明确是估算值，
-   * 不与 API 的 dayNtlVlm 混用，也不会读取 decisionTime 之后的数据。
+   * 用决策时点前一个完整 UTC 日的 1d K 线估算成交额。日 K 独立落表，
+   * 不与 5m 研究数据或 API 的滚动 dayNtlVlm 混用。
    */
-  candleNotional24h(asOf: number, limit = 50): Array<{ symbol: string; estimatedNotional: number; barCount: number }> {
+  dailyCandleNotional(asOf: number, limit = 50): Array<{ symbol: string; estimatedNotional: number; timestamp: number }> {
+    const decisionDayStart = Math.floor(asOf / DAY_MS) * DAY_MS;
+    const targetTimestamp = decisionDayStart - DAY_MS;
+    if (targetTimestamp < 0) return [];
     return this.database.db.prepare(`
-      SELECT symbol,
-             SUM(estimated_notional_volume) AS estimatedNotional,
-             COUNT(*) AS barCount
-      FROM candles
-      WHERE interval = ? AND timestamp >= ? AND timestamp < ? AND close_timestamp <= ?
-      GROUP BY symbol
-      -- There are exactly 288 possible 5m timestamps in this half-open
-      -- window. The primary key prevents duplicates, so COUNT(*) = 288 is a
-      -- strict completeness check and rejects gaps/late listings.
-      HAVING COUNT(*) = ?
+      SELECT symbol, estimated_notional_volume AS estimatedNotional, timestamp
+      FROM daily_candles
+      WHERE timestamp = ? AND close_timestamp < ?
       ORDER BY estimatedNotional DESC, symbol ASC
       LIMIT ?
-    `).all(HYPERLIQUID_CANDLE_INTERVAL, asOf - 24 * HOUR_MS, asOf, asOf, BARS_PER_DAY, Math.max(1, Math.trunc(limit))) as unknown as Array<{ symbol: string; estimatedNotional: number; barCount: number }>;
+    `).all(targetTimestamp, asOf, Math.max(1, Math.trunc(limit))) as unknown as Array<{ symbol: string; estimatedNotional: number; timestamp: number }>;
+  }
+
+  /** 只统计决策日前已经出现过完整日 K 的市场，避免未来上市市场污染覆盖率。 */
+  knownDailySymbolsAtOrBefore(asOf: number): string[] {
+    const decisionDayStart = Math.floor(asOf / DAY_MS) * DAY_MS;
+    const rows = this.database.db.prepare(`
+      SELECT DISTINCT symbol FROM daily_candles
+      WHERE timestamp < ? AND close_timestamp < ?
+      ORDER BY symbol ASC
+    `).all(decisionDayStart, asOf) as Array<{ symbol?: string }>;
+    return rows.map((row) => row.symbol).filter((symbol): symbol is string => typeof symbol === 'string' && symbol.length > 0);
   }
 
   /** 只返回在 as-of 前确实出现过 candle 的市场，避免把未来上市市场计入覆盖率。 */
   knownSymbolsAtOrBefore(asOf: number): string[] {
     const rows = this.database.db.prepare(`
       SELECT DISTINCT symbol FROM candles
-      WHERE interval = ? AND timestamp < ? AND close_timestamp <= ?
+      WHERE timestamp < ? AND close_timestamp <= ?
       ORDER BY symbol ASC
-    `).all(HYPERLIQUID_CANDLE_INTERVAL, asOf, asOf) as Array<{ symbol?: string }>;
+    `).all(asOf, asOf) as Array<{ symbol?: string }>;
     return rows.map((row) => row.symbol).filter((symbol): symbol is string => typeof symbol === 'string' && symbol.length > 0);
   }
 
@@ -144,39 +204,37 @@ export class MarketHistoryRepository {
       SELECT symbol, timestamp, funding_rate AS fundingRate
       FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp ASC
     `).all(symbol, startTime, endTime) as unknown as FundingBar[];
-    const buckets = new Map<number, { sum: number; count: number }>();
-    for (const row of rows) {
-      const timestamp = Math.floor(row.timestamp / HOUR_MS) * HOUR_MS;
-      const bucket = buckets.get(timestamp);
-      if (bucket) { bucket.sum += row.fundingRate; bucket.count += 1; }
-      else buckets.set(timestamp, { sum: row.fundingRate, count: 1 });
-    }
-    return [...buckets.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([timestamp, bucket]) => ({ symbol, timestamp, fundingRate: bucket.sum / bucket.count }));
+    return rows.map((row) => ({ symbol: row.symbol, timestamp: row.timestamp, fundingRate: row.fundingRate }));
 }
 
   countCandles(symbol: string, startTime: number, endTime: number): number {
     const row = this.database.db.prepare(
-      'SELECT COUNT(*) AS count FROM candles WHERE interval = ? AND symbol = ? AND timestamp >= ? AND timestamp < ?',
-    ).get(HYPERLIQUID_CANDLE_INTERVAL, symbol, startTime, endTime) as { count: number } | undefined;
+      'SELECT COUNT(*) AS count FROM candles WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+    ).get(symbol, startTime, endTime) as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  countDailyCandles(symbol: string, startTime: number, endTime: number): number {
+    const row = this.database.db.prepare(
+      'SELECT COUNT(*) AS count FROM daily_candles WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+    ).get(symbol, startTime, endTime) as { count: number } | undefined;
     return row?.count ?? 0;
   }
 
   countFunding(symbol: string, startTime: number, endTime: number): number {
     const row = this.database.db.prepare(
-      'SELECT COUNT(DISTINCT (timestamp / 3600000)) AS count FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
+      'SELECT COUNT(*) AS count FROM funding_rates WHERE symbol = ? AND timestamp >= ? AND timestamp < ?',
     ).get(symbol, startTime, endTime) as { count: number } | undefined;
     return row?.count ?? 0;
   }
 
   latestCandleTimestamp(symbol: string): number | null {
-    const row = this.database.db.prepare('SELECT MAX(timestamp) AS t FROM candles WHERE interval = ? AND symbol = ?').get(HYPERLIQUID_CANDLE_INTERVAL, symbol) as { t: number | null } | undefined;
+    const row = this.database.db.prepare('SELECT MAX(timestamp) AS t FROM candles WHERE symbol = ?').get(symbol) as { t: number | null } | undefined;
     return row?.t ?? null;
   }
 
-  earliestCandleTimestamp(symbol: string): number | null {
-    const row = this.database.db.prepare('SELECT MIN(timestamp) AS t FROM candles WHERE interval = ? AND symbol = ?').get(HYPERLIQUID_CANDLE_INTERVAL, symbol) as { t: number | null } | undefined;
+  latestDailyCandleTimestamp(symbol: string): number | null {
+    const row = this.database.db.prepare('SELECT MAX(timestamp) AS t FROM daily_candles WHERE symbol = ?').get(symbol) as { t: number | null } | undefined;
     return row?.t ?? null;
   }
 
@@ -185,10 +243,6 @@ export class MarketHistoryRepository {
     return row?.t === null || row?.t === undefined ? null : Math.floor(row.t / HOUR_MS) * HOUR_MS;
   }
 
-  earliestFundingTimestamp(symbol: string): number | null {
-    const row = this.database.db.prepare('SELECT MIN(timestamp) AS t FROM funding_rates WHERE symbol = ?').get(symbol) as { t: number | null } | undefined;
-    return row?.t === null || row?.t === undefined ? null : Math.floor(row.t / HOUR_MS) * HOUR_MS;
-  }
 }
 
 /** 向历史方向分页，重复执行只做 upsert，不生成重复 bar。 */
@@ -199,18 +253,39 @@ export async function backfillCandles(
   startTime: number,
   endTime: number,
 ): Promise<number> {
-  let cursor = Math.max(startTime, 0);
-  let total = 0;
-  while (cursor < endTime) {
-    const raw = await client.candleSnapshot(symbol, cursor, endTime);
-    const rows = raw.map((item) => parseCandle(symbol, item)).filter((item): item is CandleBar => item !== null && item.closeTimestamp <= Date.now());
-    total += repository.saveCandles(rows);
-    if (raw.length < CANDLE_PAGE_LIMIT) break;
-    const oldest = rows.reduce((value, row) => Math.min(value, row.timestamp), endTime);
-    if (oldest <= cursor) break;
-    endTime = oldest;
-  }
-  return total;
+  const requestStart = Math.max(startTime, 0);
+  if (requestStart >= endTime) return 0;
+  // candleSnapshot 不是可向历史翻页的接口；官方只暴露全局最近 5000 根。
+  const raw = await client.candleSnapshot(symbol, requestStart, endTime);
+  const rows = raw
+    .map((item) => parseCandle(symbol, item))
+    .filter((item): item is CandleBar => item !== null
+      && item.timestamp >= requestStart
+      && item.timestamp < endTime
+      && item.closeTimestamp <= Date.now());
+  return repository.saveCandles(rows);
+}
+
+/** 独立回补 UTC 日 K；只保存请求截止前已经完整收盘的自然日。 */
+export async function backfillDailyCandles(
+  client: HyperliquidClient,
+  repository: MarketHistoryRepository,
+  symbol: string,
+  startTime: number,
+  endTime: number,
+): Promise<number> {
+  const requestStart = Math.max(0, Math.floor(startTime / DAY_MS) * DAY_MS);
+  if (requestStart >= endTime) return 0;
+  const raw = await client.candleSnapshot(symbol, requestStart, endTime, HYPERLIQUID_DAILY_CANDLE_INTERVAL);
+  const rows = raw
+    .map((item) => parseDailyCandle(symbol, item))
+    .filter((item): item is CandleBar =>
+      item !== null
+      && item.timestamp >= requestStart
+      && item.timestamp < endTime
+      && item.closeTimestamp < endTime
+      && item.closeTimestamp <= Date.now());
+  return repository.saveDailyCandles(rows);
 }
 
 export async function backfillFunding(
@@ -224,12 +299,15 @@ export async function backfillFunding(
   let total = 0;
   while (cursor < endTime) {
     const raw = await client.fundingHistory(symbol, cursor, endTime);
-    const rows = raw.map((item) => parseFunding(symbol, item)).filter((item): item is FundingBar => item !== null);
+    const rows = raw
+      .map((item) => parseFunding(symbol, item))
+      .filter((item): item is FundingBar => item !== null && item.timestamp >= cursor && item.timestamp < endTime);
     total += repository.saveFunding(rows);
-    if (raw.length < CANDLE_PAGE_LIMIT) break;
-    const oldest = rows.reduce((value, row) => Math.min(value, row.timestamp), endTime);
-    if (oldest <= cursor) break;
-    endTime = oldest;
+    if (raw.length < 500) break;
+    const latest = rows.reduce((value, row) => Math.max(value, row.timestamp), cursor - 1);
+    const next = latest + 1;
+    if (next <= cursor) break;
+    cursor = next;
   }
   return total;
 }
@@ -260,10 +338,10 @@ export interface IngestOptions {
   requestGapMs?: number;
   /** 最新数据足够新时，要求窗口内至少有多少行才可跳过；默认要求整个窗口的 5m bar 数。 */
   minimumBars?: number;
-  /** 研究场景下允许较晚上市的 symbol 缺少上市前历史，不重复请求不可存在的数据。 */
-  ignorePreListingHistory?: boolean;
   /** 是否回补 candle；默认 true。研究选池阶段可关闭 funding 或 candle 的一侧。 */
   includeCandles?: boolean;
+  /** 是否回补独立 1d candle；默认 false，由每日市场池或完整回补显式开启。 */
+  includeDailyCandles?: boolean;
   /** 是否回补 funding；默认 true。纯研究/市场池构建无需为全部标的下载 funding。 */
   includeFunding?: boolean;
   /** 每完成一个 symbol 后回调，供编排任务持久化细粒度进度。 */
@@ -273,6 +351,7 @@ export interface IngestOptions {
 export interface IngestSymbolResult {
   symbol: string;
   candles: number;
+  dailyCandles: number;
   funding: number;
   error?: string;
 }
@@ -282,6 +361,7 @@ export interface IngestSummary {
   completed: number;
   failed: number;
   candlesSaved: number;
+  dailyCandlesSaved: number;
   fundingSaved: number;
   results: IngestSymbolResult[];
 }
@@ -309,29 +389,36 @@ export class HistoryIngestService {
   /** 返回 null 表示该起止窗口已覆盖，无需请求；否则返回真正的拉取起点。 */
   private candleStart(symbol: string, startTime: number, endTime: number, options: IngestOptions): number | null {
     const latest = this.repository.latestCandleTimestamp(symbol);
-    const earliest = this.repository.earliestCandleTimestamp(symbol);
-    if (latest === null || earliest === null) return startTime;
+    if (latest === null) return startTime;
     const availableBars = this.repository.countCandles(symbol, startTime, endTime);
     const minimumBars = options.minimumBars ?? Math.max(1, Math.ceil((endTime - startTime) / BAR_MS));
     const enoughBars = availableBars >= minimumBars;
-    const preListing = options.ignorePreListingHistory === true && earliest > startTime;
-    // 最新已收盘 bar 足够新且根数足够时不重复拉取；研究场景下，上市前不存在的
-    // 历史也不应成为每次研究都重新请求的理由。
-    if (latest >= endTime - 2 * BAR_MS && (enoughBars || preListing)) return null;
-    // 否则从起点拉取到现有最新 bar，向前补齐缺口。
-    return Math.min(startTime, latest);
+    if (latest >= endTime - 2 * BAR_MS && enoughBars) return null;
+    return startTime;
   }
 
-  private fundingStart(symbol: string, startTime: number, endTime: number, options: IngestOptions): number | null {
+  private dailyCandleStart(symbol: string, startTime: number, endTime: number): number | null {
+    const alignedStart = Math.max(0, Math.floor(startTime / DAY_MS) * DAY_MS);
+    const endDayStart = Math.floor(endTime / DAY_MS) * DAY_MS;
+    const expectedBars = Math.max(0, Math.trunc((endDayStart - alignedStart) / DAY_MS));
+    if (expectedBars === 0) return null;
+    const latest = this.repository.latestDailyCandleTimestamp(symbol);
+    if (latest === null) return alignedStart;
+    const availableBars = this.repository.countDailyCandles(symbol, alignedStart, endDayStart);
+    const enoughBars = availableBars >= expectedBars;
+    const latestExpected = endDayStart - DAY_MS;
+    if (latest >= latestExpected && enoughBars) return null;
+    return alignedStart;
+  }
+
+  private fundingStart(symbol: string, startTime: number, endTime: number): number | null {
     const latest = this.repository.latestFundingTimestamp(symbol);
-    const earliest = this.repository.earliestFundingTimestamp(symbol);
-    if (latest === null || earliest === null) return startTime;
+    if (latest === null) return startTime;
     const availableBars = this.repository.countFunding(symbol, startTime, endTime);
     const minimumBars = Math.max(1, Math.ceil((endTime - startTime) / HOUR_MS));
     const enoughBars = availableBars >= minimumBars;
-    const preListing = options.ignorePreListingHistory === true && earliest > startTime;
-    if (latest >= endTime - 2 * HOUR_MS && (enoughBars || preListing)) return null;
-    return Math.min(startTime, latest);
+    if (latest >= endTime - 2 * HOUR_MS && enoughBars) return null;
+    return startTime;
   }
 
   /** 并发回补一组合约的 candles 与 funding；单个合约失败不影响其余。 */
@@ -350,7 +437,7 @@ export class HistoryIngestService {
         if (index >= symbols.length) return;
         const symbol = symbols[index];
         if (symbol === undefined) return;
-        const result: IngestSymbolResult = { symbol, candles: 0, funding: 0 };
+        const result: IngestSymbolResult = { symbol, candles: 0, dailyCandles: 0, funding: 0 };
         results[index] = result;
         try {
           if (options.includeCandles !== false) {
@@ -360,8 +447,15 @@ export class HistoryIngestService {
                 backfillCandles(this.client, this.repository, symbol, candleStart, endTime));
             }
           }
+          if (options.includeDailyCandles === true) {
+            const dailyStart = this.dailyCandleStart(symbol, options.startTime, endTime);
+            if (dailyStart !== null) {
+              result.dailyCandles = await this.withRetry(() =>
+                backfillDailyCandles(this.client, this.repository, symbol, dailyStart, endTime));
+            }
+          }
           if (options.includeFunding !== false) {
-            const fundingStart = this.fundingStart(symbol, options.startTime, endTime, options);
+            const fundingStart = this.fundingStart(symbol, options.startTime, endTime);
             if (fundingStart !== null) {
               result.funding = await this.withRetry(() =>
                 backfillFunding(this.client, this.repository, symbol, fundingStart, endTime));
@@ -384,6 +478,7 @@ export class HistoryIngestService {
       completed: completed.length,
       failed: results.filter((result) => result.error).length,
       candlesSaved: completed.reduce((sum, result) => sum + result.candles, 0),
+      dailyCandlesSaved: completed.reduce((sum, result) => sum + result.dailyCandles, 0),
       fundingSaved: completed.reduce((sum, result) => sum + result.funding, 0),
       results,
     };
