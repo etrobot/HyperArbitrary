@@ -104,23 +104,29 @@ export const MIN_VALIDATION_BARS = 12 * BARS_PER_HOUR;
 export const DEFAULT_ROLL_STEP_BARS = BARS_PER_DAY;
 
 // ---------------------------------------------------------------------------
-// 趋势模块（5m 多尺度，时间跨度保持不变）
+// 趋势模块（5m + 日K 多尺度混合）
 // ---------------------------------------------------------------------------
 
-/** 短周期：24h / 72h 收益与波动对应的 bar 数。 */
+/** 短周期：24h / 72h 收益与波动对应的 5m bar 数。 */
 export const TREND_SHORT_BARS = [24 * BARS_PER_HOUR, 72 * BARS_PER_HOUR] as const;
-/** 中周期：7d / 14d 斜率与 R² 对应的 bar 数。 */
+/** 中周期：7d / 14d 斜率与 R² 对应的 5m bar 数。 */
 export const TREND_MEDIUM_BARS = [7 * BARS_PER_DAY, 14 * BARS_PER_DAY] as const;
-/** 长周期：30d。 */
+/** 长周期：30d（5m bar 数，用于 short-term 特征回退）。 */
 export const TREND_LONG_BARS = 30 * BARS_PER_DAY;
-/** 量能与波动基线回看 30d。 */
+/** 量能与波动基线回看 30d（5m bar）。 */
 export const TREND_BASELINE_BARS = 30 * BARS_PER_DAY;
-/** 结构：中轴穿越与独立回调段统计窗口 14d。 */
+/** 结构：中轴穿越与独立回调段统计窗口 14d（5m bar）。 */
 export const TREND_STRUCTURE_BARS = 14 * BARS_PER_DAY;
-/** 趋势需要的最少有效样本，不足返回 unknown */
+/** 趋势需要的最少 5m 有效样本，不足返回 unknown */
 export const TREND_MIN_SAMPLES = 24 * BARS_PER_HOUR;
+/** 30d 长周期趋势使用日 K 的 bar 数（30 根日 K = 30 自然日）。 */
+export const TREND_DAILY_LONG = 30;
+/** 14d 结构分析使用日 K 的 bar 数（14 根日 K = 14 自然日）。 */
+export const TREND_DAILY_STRUCTURE = 14;
+/** 日 K 趋势的最小有效样本数（不足则回退到 5m 计算）。 */
+export const TREND_DAILY_MIN_SAMPLES = 5;
 /** 趋势配置版本，阈值写入配置以便缓存与复现 */
-export const TREND_CONFIG_VERSION = 'trend-5m-v2';
+export const TREND_CONFIG_VERSION = 'trend-5m-v3';
 
 // ---------------------------------------------------------------------------
 // 组合回测

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildSplitSchedule, assertSchedule, isStrictlyMonotonic } from '../backend/src/optimization/timeSeriesSplitter.js';
+import { buildSplitSchedule, assertSchedule, isStrictlyMonotonic, maxFeasibleResearchBars } from '../backend/src/optimization/timeSeriesSplitter.js';
 import { BAR } from './helpers.js';
 
 const BARS_PER_DAY = 288;
@@ -51,4 +51,20 @@ test('默认档位内可生成前推折', () => {
   const schedule = buildSplitSchedule(timestamps, { innerFolds: 3, finalTestRatio: 0.2, requiredResearchBars: 600 });
   assert.ok(schedule.folds.length >= 3);
   assert.ok(schedule.finalTest.end > schedule.finalTest.start);
+});
+
+test('17 天窗口下第 0 折最多约 3 天 lookback，装不下 14 天轴', () => {
+  const n = 17 * BARS_PER_DAY;
+  const feasible = maxFeasibleResearchBars(n, { innerFolds: 3, finalTestRatio: 0.2 });
+  assert.ok(feasible >= 3 * BARS_PER_DAY, `feasible=${feasible}`);
+  assert.ok(feasible < 5 * BARS_PER_DAY, `feasible=${feasible} 不应虚高到 5 天以上`);
+  assert.ok(feasible < 14 * BARS_PER_DAY);
+  assert.doesNotThrow(() => buildSplitSchedule(
+    Array.from({ length: n }, (_, i) => i * BAR),
+    { innerFolds: 3, finalTestRatio: 0.2, requiredResearchBars: 3 * BARS_PER_DAY },
+  ));
+  assert.throws(() => buildSplitSchedule(
+    Array.from({ length: n }, (_, i) => i * BAR),
+    { innerFolds: 3, finalTestRatio: 0.2, requiredResearchBars: 14 * BARS_PER_DAY },
+  ), /无法容纳 lookbackBars/);
 });

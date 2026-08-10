@@ -27,7 +27,7 @@ import {
   DEFAULT_MAX_LAG_BARS,
   DEFAULT_MIN_OVERLAP_BARS,
   DEFAULT_PERMUTATIONS,
-  DEFAULT_RESEARCH_DAYS,
+  TOTAL_HISTORY_DAYS,
   DEFAULT_TRAIN_RATIO,
   RESULT_CACHE_NAMESPACE,
 } from '../../shared/constants';
@@ -87,7 +87,8 @@ const STORAGE_NAMESPACE = `${RESULT_CACHE_NAMESPACE}.`;
 const PIPELINE_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}pipelineRunId`;
 const WALK_FORWARD_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}walkForwardRunId`;
 const defaultEndDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
-const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - DEFAULT_RESEARCH_DAYS * DAY_MS).toISOString().slice(0, 10);
+// 联合优化嵌套折需要接近官方 5m 全窗口；默认用 TOTAL_HISTORY_DAYS，避免 lookback 轴装不进第 0 折。
+const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - TOTAL_HISTORY_DAYS * DAY_MS).toISOString().slice(0, 10);
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -246,6 +247,17 @@ export default function App(): ReactElement {
     })();
   }, []);
 
+  // 切换到回测 tab 或退出联合优化模式时，自动加载最新 walk-forward 结果
+  useEffect(() => {
+    if (view !== 'backtest' || busy) return;
+    void (async () => {
+      try {
+        const latest = await fetchLatestWalkForwardRun();
+        if (latest) applyWalkForward(latest);
+      } catch { /* 静默忽略，用户可手动触发 */ }
+    })();
+  }, [view, busy, jointMode]);
+
   const stopPipeline = async () => {
     if (!pipeline || !pipelineActive) return;
     try { applyPipelineResult(await cancelPipelineRun(pipeline.id)); } catch (caught) { setError(errorMessage(caught)); }
@@ -277,15 +289,25 @@ export default function App(): ReactElement {
   const applyJointAsync = async (research: Partial<ResearchConfig>, backtest: PortfolioBacktestConfig, doWalkForward: boolean) => {
     setResearchConfig(research);
     setBacktestConfig(backtest);
-    if (!doWalkForward) return;
     setJointMode(false);
+    setView('backtest');
+
+    if (!doWalkForward) {
+      // 仅应用参数：加载最新一次 walk-forward 结果到回测 tab 展示
+      try {
+        const latest = await fetchLatestWalkForwardRun();
+        if (latest) applyWalkForward(latest);
+      } catch { /* 静默忽略 */ }
+      return;
+    }
+
     // setState 异步：walk-forward 请求必须显式携带刚应用的配置，不能依赖闭包里的旧 state。
     if (walkForwardActive) return;
     const startTime = parseUtcDateInput(walkStartDate);
     const endDateStart = parseUtcDateInput(walkEndDate);
     const endTime = Number.isFinite(endDateStart) ? endDateStart + DAY_MS : Number.NaN;
     if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) { setError('请选择有效的 UTC 回测日期区间'); return; }
-    setView('backtest'); setError(null); setBusy(true); setBacktest(null); setWalkForward(null);
+    setError(null); setBusy(true); setBacktest(null); setWalkForward(null);
     const request: WalkForwardBacktestRequest = {
       startTime, endTime, decisionTimeUtcHour: 0, rebalanceEveryDays: 1, topPairsPerDay: walkTopPairs,
       marketUniverseMode: walkUniverseMode, fallbackPolicy: walkFallbackPolicy,

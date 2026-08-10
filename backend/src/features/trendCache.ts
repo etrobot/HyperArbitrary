@@ -35,14 +35,14 @@ export class TrendCache {
   }
 
   /** 读取或计算一个时点的趋势 Profile。`bars` 必须已按该时点截断。 */
-  profile(symbol: string, timestamp: number, bars: CandleBar[], funding?: FundingBar[]): TrendProfile {
+  profile(symbol: string, timestamp: number, bars: CandleBar[], funding?: FundingBar[], dailyBars?: CandleBar[]): TrendProfile {
     const key = this.keyOf({ symbol, timestamp, version: TREND_CONFIG_VERSION });
     const cached = this.entries.get(key);
     if (cached) {
       this.touch(key);
       return cached;
     }
-    const profile = buildTrendProfile({ symbol, timestamp, bars, funding });
+    const profile = buildTrendProfile({ symbol, timestamp, bars, funding, dailyBars });
     this.entries.set(key, profile);
     this.touch(key);
     return profile;

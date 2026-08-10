@@ -102,7 +102,7 @@ export function OptimizationPanel({
     <div className="mb-3">
       <span className="eyebrow"><Settings2 size={13} /> JOINT OPTIMIZATION</span>
       <h2 className="mt-1 text-ink font-semibold text-sm">联合参数优化</h2>
-      <p className="mt-1.5 text-muted text-[10px] leading-relaxed">外层搜索研究参数、内层搜索交易参数；启动时自动回补日 K，并用最近一个已收盘 UTC 日的成交额选市场池（结束日=今天时用昨天）。</p>
+      <p className="mt-1.5 text-muted text-[10px] leading-relaxed">外层搜索研究参数、内层搜索交易参数；启动时优先复用本地日 K/5m 缓存，只补缺口，并用最近一个已收盘 UTC 日的成交额选市场池。默认需约 17 天 5m 历史；下载归档目前是 1h 数据，不能替代 5m lookback。</p>
     </div>
 
     <div className="sidebar-setting-table">

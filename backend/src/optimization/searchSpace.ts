@@ -72,9 +72,10 @@ export const RESEARCH_AXIS_KEYS = [
 export type ResearchAxisKey = (typeof RESEARCH_AXIS_KEYS)[number];
 
 export const DEFAULT_RESEARCH_AXES: ResearchOptimizationAxis[] = [
-  { key: 'lookbackBars', min: 5 * _BARS_PER_DAY, max: 14 * _BARS_PER_DAY, step: _BARS_PER_DAY, integer: true },
+  // Hyperliquid 5m 官方窗口约 17 天；嵌套折 + 20% 测试后第 0 折约只能容纳 ~3 天 lookback。
+  { key: 'lookbackBars', min: 2 * _BARS_PER_DAY, max: 3 * _BARS_PER_DAY, step: _BARS_PER_DAY, integer: true },
   { key: 'maxLagBars', min: 2 * _BARS_PER_HOUR, max: 12 * _BARS_PER_HOUR, step: 2 * _BARS_PER_HOUR, integer: true },
-  { key: 'minOverlapBars', min: 2 * _BARS_PER_DAY, max: 5 * _BARS_PER_DAY, step: _BARS_PER_DAY, integer: true },
+  { key: 'minOverlapBars', min: 1 * _BARS_PER_DAY, max: 2 * _BARS_PER_DAY, step: _BARS_PER_DAY, integer: true },
   { key: 'fdrQ', min: 0.05, max: 0.2, step: 0.05 },
   { key: 'permutations', min: 100, max: 500, step: 50, integer: true },
   { key: 'maxPairs', min: 5, max: 30, step: 5, integer: true },

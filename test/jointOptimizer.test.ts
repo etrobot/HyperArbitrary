@@ -114,3 +114,21 @@ test('数据不足时返回明确错误而非输出推荐', { timeout: 60_000 },
   assert.ok(result.warnings.length > 0);
   assert.equal(result.bestResearchConfig, null);
 });
+
+test('数据折充足但没有候选通过时返回 not_recommended', { timeout: 60_000 }, () => {
+  const { series } = buildSeries();
+  const { baseResearchConfig, researchAxes } = config();
+  const result = runJointOptimization({
+    series,
+    baseResearchConfig: { ...baseResearchConfig, minLagEdge: 2 },
+    baseBacktestConfig: { ...DEFAULT_PORTFOLIO_CONFIG, initialCapital: 100_000, feeRate: 0.0001, costFloorMultiple: 1 },
+    researchAxes: researchAxes.filter((axis) => axis.key !== 'fdrQ'),
+    tradeAxes: DEFAULT_SEARCH_AXES.filter((axis) => axis.key === 'signalZ'),
+    validation: { innerFolds: 2, finalTestRatio: 0.2, minValidFolds: 1 },
+    budget: { maxResearchCandidates: 2, shortlistedCandidates: 1, tradeTrialsPerCandidate: 4 },
+    seed: 7,
+  });
+  assert.ok(result.researchCandidates.length > 0);
+  assert.equal(result.bestResearchConfig, null);
+  assert.equal(result.recommendationStatus, 'not_recommended');
+});

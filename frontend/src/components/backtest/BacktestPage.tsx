@@ -1,8 +1,8 @@
-import type { ReactNode } from 'react';
-import { AlertTriangle, CalendarRange, FlaskConical, Play, X } from 'lucide-react';
+import { type ReactNode } from 'react';
+import { AlertTriangle, BarChart3, CalendarRange, FlaskConical, Play, X } from 'lucide-react';
 import type { MarketUniverseFallbackPolicy, MarketUniverseMode, PortfolioBacktestConfig, ResearchConfig, WalkForwardBacktestResult, WalkForwardRunView } from '../../../../shared/types';
 import { BARS_PER_DAY, BARS_PER_HOUR, DEFAULT_LOOKBACK_BARS, DEFAULT_MAX_LAG_BARS } from '../../../../shared/constants';
-import { BacktestCharts } from './BacktestCharts';
+import { BacktestCharts, BacktestMetricsSidebar } from './BacktestCharts';
 import { BacktestControls } from './BacktestControls';
 import { JointOptimizationWorkbench } from './JointOptimizationWorkbench';
 
@@ -64,9 +64,7 @@ function SettingRow({ label, code, unit, children }: SettingRowProps) {
 
 function EmptyBacktestWorkspace({ busy, progress }: { busy: boolean; progress: number }) {
   return <div className="backtest-result-workspace">
-    <section className="backtest-metric-strip" aria-label="等待回测的核心指标">
-      {['最终权益', '累计收益', '最大回撤', '夏普比率', '胜率', '完成交易'].map((label) => <article key={label}><small>{label}</small><strong>—</strong><span>WAITING</span></article>)}
-    </section>
+    <BacktestMetricsSidebar result={null} />
     <section className="backtest-equity-panel">
       <header className="terminal-panel-head"><div><span className="eyebrow">EQUITY CURVE</span><h3>组合净值曲线</h3></div><span className="terminal-panel-meta">5 分钟 K 线</span></header>
       <div className="chart-empty h-full"><span className="text-primary font-mono text-xl">{busy ? `${Math.round(progress * 100)}%` : 'READY'}</span><strong className="text-ink font-medium text-sm">{busy ? '正在构建历史组合净值' : '配置右侧参数并开始回测'}</strong><span>曲线会固定显示在这里，不再把页面向下拉长。</span></div>
@@ -160,6 +158,8 @@ export function BacktestPage(props: Props) {
               <p className="mt-2 text-muted-soft text-[10px] leading-relaxed">界面已换算成人类可读单位；后端仍按 5 分钟 bar 精确执行。</p>
             </div>
           </details>
+
+          {result && result.trades.length === 0 && <DiagnosticFunnel result={result} />}
         </div>
 
         <footer className="backtest-settings-actions">
@@ -170,4 +170,87 @@ export function BacktestPage(props: Props) {
       </aside>
     </div>
   </div>;
+}
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  insufficient_history: '历史数据不足',
+  no_signal: '无冲击信号',
+  trend_filter: '趋势过滤',
+  cost_floor: '成本门槛',
+  max_positions: '持仓上限',
+  symbol_exposure: '标的敞口',
+  insufficient_cash: '资金不足',
+  missing_price: '价格缺失',
+  gross_notional: '总名义超限',
+  selection_changed: '选池变更',
+  time_gap: '时间缺口',
+};
+
+function DiagnosticFunnel({ result }: { result: WalkForwardBacktestResult }) {
+  const hasFunnel = (result.selectedPairCount ?? 0) > 0
+    || (result.signalEvaluatedCount ?? 0) > 0
+    || (result.signalTriggeredCount ?? 0) > 0
+    || Object.keys(result.skipReasons).length > 0;
+
+  return <details className="border-t border-hairline group" open>
+    <summary className="flex items-center gap-2 px-3.5 py-3 cursor-pointer text-ink text-[11px] font-medium list-none">
+      <AlertTriangle size={13} className="text-accent-amber" /> 回测诊断（无成交）
+      <span className="ml-auto text-muted-soft font-mono group-open:rotate-90 transition-transform">›</span>
+    </summary>
+    <div className="px-3.5 pb-3.5 space-y-3">
+      {/* 警告 */}
+      {result.warnings.length > 0 && <div className="diagnostic-warnings">
+        <span className="diagnostic-warnings-title"><AlertTriangle size={12} /> 回测提示</span>
+        <ul>{result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
+      </div>}
+
+      {/* 每日选池状态 */}
+      <div className="diagnostic-section">
+        <span className="diagnostic-section-title"><CalendarRange size={12} /> 每日选池状态</span>
+        <div className="diagnostic-grid">
+          <div className="diagnostic-item"><small>请求决策日</small><strong>{result.dailySelectionStats.requestedDays}</strong></div>
+          <div className="diagnostic-item"><small>可交易</small><strong className="text-accent-emerald">{result.dailySelectionStats.readyDays}</strong></div>
+          <div className="diagnostic-item"><small>无候选</small><strong className="text-muted">{result.dailySelectionStats.emptyDays}</strong></div>
+          <div className="diagnostic-item"><small>数据缺失</small><strong className="text-accent-rose">{result.dailySelectionStats.unavailableDays}</strong></div>
+          <div className="diagnostic-item"><small>研究失败</small><strong className="text-accent-rose">{result.dailySelectionStats.failedDays}</strong></div>
+          <div className="diagnostic-item"><small>涉及配对</small><strong>{result.dailySelectionStats.uniquePairs}</strong></div>
+        </div>
+      </div>
+
+      {/* 信号漏斗 */}
+      {hasFunnel && <div className="diagnostic-section">
+        <span className="diagnostic-section-title"><BarChart3 size={12} /> 信号漏斗</span>
+        <div className="diagnostic-funnel">
+          <div className="funnel-step"><span className="funnel-label">研究入选配对</span><span className="funnel-value">{result.selectedPairCount ?? 0}</span></div>
+          <div className="funnel-arrow">↓</div>
+          <div className="funnel-step"><span className="funnel-label">信号评估次数</span><span className="funnel-value">{result.signalEvaluatedCount ?? 0}</span></div>
+          <div className="funnel-arrow">↓</div>
+          <div className="funnel-step"><span className="funnel-label">信号触发</span><span className="funnel-value">{result.signalTriggeredCount ?? 0}</span></div>
+          <div className="funnel-arrow">↓</div>
+          <div className="funnel-step"><span className="funnel-label">最终成交</span><span className="funnel-value">{result.trades.length}</span></div>
+        </div>
+      </div>}
+
+      {/* 跳过原因 */}
+      {Object.keys(result.skipReasons).length > 0 && <div className="diagnostic-section">
+        <span className="diagnostic-section-title">跳过原因</span>
+        <div className="diagnostic-grid">
+          {Object.entries(result.skipReasons).map(([reason, count]) => <div className="diagnostic-item" key={reason}><small>{SKIP_REASON_LABELS[reason] ?? reason}</small><strong>{count}</strong></div>)}
+        </div>
+      </div>}
+
+      {/* 具体漏斗计数 */}
+      <div className="diagnostic-section">
+        <span className="diagnostic-section-title">详细跳过计数</span>
+        <div className="diagnostic-grid">
+          {result.skippedNoShock !== undefined && <div className="diagnostic-item"><small>无冲击</small><strong>{result.skippedNoShock}</strong></div>}
+          {result.skippedResponseCompleted !== undefined && <div className="diagnostic-item"><small>已持仓</small><strong>{result.skippedResponseCompleted}</strong></div>}
+          {result.skippedCostFloor !== undefined && <div className="diagnostic-item"><small>成本门槛</small><strong>{result.skippedCostFloor}</strong></div>}
+          {result.skippedPositionLimit !== undefined && <div className="diagnostic-item"><small>持仓上限</small><strong>{result.skippedPositionLimit}</strong></div>}
+          {result.skippedSymbolExposure !== undefined && <div className="diagnostic-item"><small>标的敞口</small><strong>{result.skippedSymbolExposure}</strong></div>}
+          {result.skippedInsufficientMargin !== undefined && <div className="diagnostic-item"><small>资金不足</small><strong>{result.skippedInsufficientMargin}</strong></div>}
+        </div>
+      </div>
+    </div>
+  </details>;
 }

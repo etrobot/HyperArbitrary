@@ -64,6 +64,56 @@ export function parseFunding(symbol: string, raw: unknown): FundingBar | null {
 export class MarketHistoryRepository {
   constructor(private readonly database: DatabaseClient) {}
 
+  private dailyFetchCoverageKey(symbol: string): string {
+    return `daily_candle_fetch_coverage_v1:${symbol}`;
+  }
+
+  /**
+   * 是否已经成功向远端查询过整个日 K 区间。除了实际 candle，持久化“已查但无数据”的
+   * 覆盖也很重要：新上市/已下架市场不应在每次任务启动时重复拉取同一空窗口。
+   */
+  hasDailyFetchCoverage(symbol: string, startTime: number, endTime: number): boolean {
+    const row = this.database.db.prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get(this.dailyFetchCoverageKey(symbol)) as { value?: string } | undefined;
+    if (!row?.value) return false;
+    try {
+      const intervals = JSON.parse(row.value) as Array<[number, number]>;
+      return intervals.some(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && start <= startTime && end >= endTime);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 记录一次成功的日 K 远端查询区间，并合并相邻覆盖。 */
+  recordDailyFetchCoverage(symbol: string, startTime: number, endTime: number): void {
+    const alignedStart = Math.max(0, Math.floor(startTime / DAY_MS) * DAY_MS);
+    const alignedEnd = Math.max(alignedStart, Math.floor(endTime / DAY_MS) * DAY_MS);
+    if (alignedEnd <= alignedStart) return;
+    const key = this.dailyFetchCoverageKey(symbol);
+    const row = this.database.db.prepare('SELECT value FROM schema_meta WHERE key = ?').get(key) as { value?: string } | undefined;
+    let intervals: Array<[number, number]> = [];
+    if (row?.value) {
+      try {
+        const parsed = JSON.parse(row.value) as Array<[number, number]>;
+        intervals = parsed.filter(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && end > start);
+      } catch {
+        intervals = [];
+      }
+    }
+    intervals.push([alignedStart, alignedEnd]);
+    intervals.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const interval of intervals) {
+      const previous = merged.at(-1);
+      if (previous && interval[0] <= previous[1]) previous[1] = Math.max(previous[1], interval[1]);
+      else merged.push([...interval]);
+    }
+    this.database.db.prepare(`
+      INSERT INTO schema_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(key, JSON.stringify(merged));
+  }
+
   saveCandles(rows: CandleBar[]): number {
     if (!rows.length) return 0;
     const statement = this.database.db.prepare(`
@@ -377,6 +427,8 @@ export interface IngestSymbolResult {
   candles: number;
   dailyCandles: number;
   funding: number;
+  /** true 表示本次至少发起过一个远端行情请求；false 表示完全命中本地缓存。 */
+  fetched: boolean;
   error?: string;
 }
 
@@ -418,6 +470,8 @@ export class HistoryIngestService {
     const minimumBars = options.minimumBars ?? Math.max(1, Math.ceil((endTime - startTime) / BAR_MS));
     const enoughBars = availableBars >= minimumBars;
     if (latest >= endTime - 2 * BAR_MS && enoughBars) return null;
+    // tip 略旧但窗口已够：只从最新 bar 之后增量追；否则（缺口/扩窗）从请求起点重拉。
+    if (enoughBars) return Math.max(startTime, latest + BAR_MS);
     return startTime;
   }
 
@@ -426,13 +480,17 @@ export class HistoryIngestService {
     const endDayStart = Math.floor(endTime / DAY_MS) * DAY_MS;
     const expectedBars = Math.max(0, Math.trunc((endDayStart - alignedStart) / DAY_MS));
     if (expectedBars === 0) return null;
+    if (this.repository.hasDailyFetchCoverage(symbol, alignedStart, endDayStart)) return null;
     const latest = this.repository.latestDailyCandleTimestamp(symbol);
     if (latest === null) return alignedStart;
     const availableBars = this.repository.countDailyCandles(symbol, alignedStart, endDayStart);
     const enoughBars = availableBars >= expectedBars;
     const latestExpected = endDayStart - DAY_MS;
+    if (latestExpected < alignedStart) return null;
     if (latest >= latestExpected && enoughBars) return null;
-    return alignedStart;
+    // tip 已到最近完整日但早期窗口不足：整段重拉；仅 tip 落后则按日增量。
+    if (latest >= latestExpected) return alignedStart;
+    return Math.max(alignedStart, latest + DAY_MS);
   }
 
   private fundingStart(symbol: string, startTime: number, endTime: number): number | null {
@@ -442,6 +500,7 @@ export class HistoryIngestService {
     const minimumBars = Math.max(1, Math.ceil((endTime - startTime) / HOUR_MS));
     const enoughBars = availableBars >= minimumBars;
     if (latest >= endTime - 2 * HOUR_MS && enoughBars) return null;
+    if (enoughBars) return Math.max(startTime, latest + HOUR_MS);
     return startTime;
   }
 
@@ -461,12 +520,13 @@ export class HistoryIngestService {
         if (index >= symbols.length) return;
         const symbol = symbols[index];
         if (symbol === undefined) return;
-        const result: IngestSymbolResult = { symbol, candles: 0, dailyCandles: 0, funding: 0 };
+        const result: IngestSymbolResult = { symbol, candles: 0, dailyCandles: 0, funding: 0, fetched: false };
         results[index] = result;
         try {
           if (options.includeCandles !== false) {
             const candleStart = this.candleStart(symbol, options.startTime, endTime, options);
             if (candleStart !== null) {
+              result.fetched = true;
               result.candles = await this.withRetry(() =>
                 backfillCandles(this.client, this.repository, symbol, candleStart, endTime));
             }
@@ -474,13 +534,17 @@ export class HistoryIngestService {
           if (options.includeDailyCandles === true) {
             const dailyStart = this.dailyCandleStart(symbol, options.startTime, endTime);
             if (dailyStart !== null) {
+              result.fetched = true;
               result.dailyCandles = await this.withRetry(() =>
                 backfillDailyCandles(this.client, this.repository, symbol, dailyStart, endTime));
+              // HTTP 成功即记录查询覆盖，即使该窗口因上市/下架边界返回 0 行。
+              this.repository.recordDailyFetchCoverage(symbol, dailyStart, endTime);
             }
           }
           if (options.includeFunding !== false) {
             const fundingStart = this.fundingStart(symbol, options.startTime, endTime);
             if (fundingStart !== null) {
+              result.fetched = true;
               result.funding = await this.withRetry(() =>
                 backfillFunding(this.client, this.repository, symbol, fundingStart, endTime));
             }
@@ -490,7 +554,8 @@ export class HistoryIngestService {
         }
         completedCount += 1;
         options.onSymbolCompleted?.(result, completedCount, symbols.length);
-        if (requestGapMs) await delay(requestGapMs);
+        // 缓存命中不占用远端限流预算，也不应为每个 symbol 白等 150ms。
+        if (result.fetched && requestGapMs) await delay(requestGapMs);
       }
     };
 

@@ -42,6 +42,26 @@ export interface SplitOptions {
   minTrainBars?: number;
 }
 
+/** 在给定总 bar 数与验证参数下，第 0 折 researchEnd 最多能覆盖的 lookback 根数。 */
+export function maxFeasibleResearchBars(
+  barCount: number,
+  options: Omit<SplitOptions, 'requiredResearchBars'>,
+): number {
+  const n = Math.max(0, Math.trunc(barCount));
+  const innerFolds = Math.max(1, Math.trunc(options.innerFolds));
+  const finalTestRatio = Math.min(0.5, Math.max(0.1, options.finalTestRatio));
+  const minValidationBars = options.minValidationBars ?? MIN_JOINT_VALIDATION_BARS;
+  const minFinalTestBars = options.minFinalTestBars ?? MIN_JOINT_FINAL_TEST_BARS;
+  const minTrainBars = options.minTrainBars ?? MIN_JOINT_SCHEDULE_BARS;
+  if (n < 2) return 0;
+  const finalTestLen = Math.max(minFinalTestBars, Math.floor(n * finalTestRatio));
+  if (finalTestLen >= n - minTrainBars) return 0;
+  const devLen = n - finalTestLen;
+  const segmentLen = Math.floor(devLen / (innerFolds + 1));
+  if (segmentLen < minValidationBars) return 0;
+  return Math.max(0, devLen - segmentLen * innerFolds);
+}
+
 /**
  * 构建嵌套 time-series fold 计划。timestamps 必须严格单调递增且只包含已收盘 bar。
  * 少于最低数据要求时抛错（不降级为同窗样本外）。
@@ -85,7 +105,10 @@ export function buildSplitSchedule(timestamps: readonly number[], options: Split
     const validationStartIdx = researchEndIdx + 1;
     const validationEndIdx = Math.min(devLen, validationStartIdx + segmentLen);
     if (researchEndIdx < requiredResearchBars) {
-      throw new Error(`数据不足：第 ${k} 折研究窗口无法容纳 lookbackBars=${requiredResearchBars} 的历史`);
+      throw new Error(
+        `第 ${k} 折研究窗口无法容纳 lookbackBars=${requiredResearchBars} 的历史` +
+        `（当前第 0 折最多 ${initialResearchLen} 根；请扩大日期区间或缩小 lookbackBars / innerFolds）`,
+      );
     }
     if (validationEndIdx - validationStartIdx < minValidationBars) {
       throw new Error(`数据不足：第 ${k} 折验证窗样本不足 ${minValidationBars} 根 bar`);

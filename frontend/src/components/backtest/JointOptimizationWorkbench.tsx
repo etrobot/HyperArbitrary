@@ -200,8 +200,11 @@ export function JointOptimizationWorkbench(props: Props) {
   const apply = (doWalkForward: boolean) => {
     if (!result?.bestResearchConfig || !result.bestBacktestConfig) return;
     if (!showDiff) { setShowDiff(true); return; }
-    props.onApply(result.bestResearchConfig, result.bestBacktestConfig);
-    if (doWalkForward) props.onApplyAndWalkForward(result.bestResearchConfig, result.bestBacktestConfig);
+    if (doWalkForward) {
+      props.onApplyAndWalkForward(result.bestResearchConfig, result.bestBacktestConfig);
+    } else {
+      props.onApply(result.bestResearchConfig, result.bestBacktestConfig);
+    }
   };
 
   const researchDiff = result?.bestResearchConfig
@@ -222,7 +225,7 @@ export function JointOptimizationWorkbench(props: Props) {
         </section>
         <div className="backtest-center-content">
           {error && <div className="mt-3 mx-3 px-3 py-2.5 border border-accent-rose/40 bg-accent-rose/9 text-[#f2a0a0] text-[11px] rounded-lg">{error}</div>}
-          {result ? <OptimizationResults result={result} /> : <div className="h-full flex flex-col items-center justify-center text-center text-muted"><span className="text-primary font-mono text-2xl mb-3">{running ? (stage === 'preparing_data' ? 'PREP' : `${Math.round(progress * 100)}%`) : 'READY'}</span><strong className="text-ink text-sm">{running ? (stage === 'preparing_data' ? '正在回补日 K 并准备市场池…' : `阶段：${stage ?? 'working'} · trial 搜索中`) : '配置右侧并启动研究与回测参数联合优化'}</strong><span className="text-[11px] mt-1">外层研究参数 → 每折动态配对 → 内层交易参数 → 成本压力 → 独立测试窗</span></div>}
+          {result ? <OptimizationResults result={result} /> : <div className="h-full flex flex-col items-center justify-center text-center text-muted"><span className="text-primary font-mono text-2xl mb-3">{running ? (stage === 'preparing_data' ? 'PREP' : `${Math.round(progress * 100)}%`) : 'READY'}</span><strong className="text-ink text-sm">{running ? (stage === 'preparing_data' ? '正在校验本地日 K 与 5m 缓存，必要时补缺口…' : `阶段：${stage ?? 'working'} · trial 搜索中`) : '配置右侧并启动研究与回测参数联合优化'}</strong><span className="text-[11px] mt-1">外层研究参数 → 每折动态配对 → 内层交易参数 → 成本压力 → 独立测试窗</span></div>}
         </div>
       </main>
       <aside className="backtest-settings-sidebar">

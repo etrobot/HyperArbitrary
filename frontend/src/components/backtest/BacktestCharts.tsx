@@ -66,14 +66,7 @@ export function BacktestCharts({ result }: Props) {
   const universes = new Map(result.universes.map((item) => [item.decisionTime, item]));
 
   return <div className="backtest-result-workspace">
-    <section className="backtest-metric-strip" aria-label="组合回测核心指标">
-      <article><small>最终权益</small><strong>{money(result.metrics.finalCapital, 0)}</strong><span>FINAL EQUITY</span></article>
-      <article><small>累计收益</small><strong className={pnlTone(result.metrics.totalReturnPct)}>{percent(result.metrics.totalReturnPct, 2, true)}</strong><span>TOTAL RETURN</span></article>
-      <article><small>最大回撤</small><strong className="text-accent-rose">{percent(result.metrics.maxDrawdownPct, 2)}</strong><span>MAX DRAWDOWN</span></article>
-      <article><small>夏普比率</small><strong>{result.metrics.sharpe === null ? '—' : result.metrics.sharpe.toFixed(2)}</strong><span>ANNUALIZED</span></article>
-      <article><small>胜率</small><strong>{result.metrics.winRate === null ? '—' : percent(result.metrics.winRate * 100, 1)}</strong><span>WIN RATE</span></article>
-      <article><small>完成交易</small><strong>{result.metrics.tradeCount}</strong><span>TRADES</span></article>
-    </section>
+    <BacktestMetricsSidebar result={result} />
 
     <section className="backtest-equity-panel">
       <header className="terminal-panel-head">
@@ -143,6 +136,34 @@ export function BacktestCharts({ result }: Props) {
       </div>
     </section>
   </div>;
+}
+
+export function BacktestMetricsSidebar({ result }: { result: WalkForwardBacktestResult | null }) {
+  if (!result) {
+    return <aside className="backtest-metrics-sidebar" aria-label="回测核心指标">
+      <header className="backtest-metrics-head"><span className="eyebrow">KEY METRICS</span><h3>核心指标</h3></header>
+      <div className="backtest-metrics-body">
+        <div className="backtest-metrics-row"><span>最终权益</span><strong>—</strong></div>
+        <div className="backtest-metrics-row"><span>累计收益</span><strong className="text-muted">—</strong></div>
+        <div className="backtest-metrics-row"><span>最大回撤</span><strong className="text-muted">—</strong></div>
+        <div className="backtest-metrics-row"><span>夏普比率</span><strong>—</strong></div>
+        <div className="backtest-metrics-row"><span>胜率</span><strong>—</strong></div>
+        <div className="backtest-metrics-row"><span>完成交易</span><strong>—</strong></div>
+      </div>
+    </aside>;
+  }
+  const metrics = result.metrics;
+  return <aside className="backtest-metrics-sidebar" aria-label="回测核心指标">
+    <header className="backtest-metrics-head"><span className="eyebrow">KEY METRICS</span><h3>核心指标</h3></header>
+    <div className="backtest-metrics-body">
+      <div className="backtest-metrics-row"><span>最终权益</span><strong>{money(metrics.finalCapital, 0)}</strong></div>
+      <div className="backtest-metrics-row"><span>累计收益</span><strong className={pnlTone(metrics.totalReturnPct)}>{percent(metrics.totalReturnPct, 2, true)}</strong></div>
+      <div className="backtest-metrics-row"><span>最大回撤</span><strong className="text-accent-rose">{percent(metrics.maxDrawdownPct, 2)}</strong></div>
+      <div className="backtest-metrics-row"><span>夏普比率</span><strong>{metrics.sharpe === null ? '—' : metrics.sharpe.toFixed(2)}</strong></div>
+      <div className="backtest-metrics-row"><span>胜率</span><strong>{metrics.winRate === null ? '—' : percent(metrics.winRate * 100, 1)}</strong></div>
+      <div className="backtest-metrics-row"><span>完成交易</span><strong>{metrics.tradeCount}</strong></div>
+    </div>
+  </aside>;
 }
 
 function ChartTooltip({ active, payload }: { active?: boolean; payload?: Array<{ payload: { tooltipLabel: string; equity: number; returnPct: number; cash: number; openPositions: number } }> }) {

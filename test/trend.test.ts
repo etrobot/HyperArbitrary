@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CandleBar } from '../shared/types.js';
-import { BAR_MS } from '../shared/constants.js';
+import { BAR_MS, DAY_MS } from '../shared/constants.js';
 import { buildTrendProfile, computeTrendAdjustment, trendFilterAllows, TREND_THRESHOLDS } from '../backend/src/features/trend.js';
 import { TrendCache } from '../backend/src/features/trendCache.js';
 
@@ -101,4 +101,40 @@ test('TrendCache 相同 (symbol, timestamp) 命中同一实例', () => {
   assert.equal(cache.profile('A', 700 * BAR, b.filter((x) => x.timestamp <= 700 * BAR)), p1);
   assert.equal(p1.regime, p2.regime);
   assert.equal(TREND_THRESHOLDS.version.length > 0, true);
+});
+
+/** 日 K 辅助：生成 symbol 的日 K 数组，每根间隔 `DAY_MS`。 */
+function dailyBars(symbol: string, closes: number[], startMillis = 0): CandleBar[] {
+  let prev = 100;
+  return closes.map((close, index) => {
+    const open = prev;
+    prev = close;
+    return {
+      symbol,
+      timestamp: startMillis + index * DAY_MS,
+      closeTimestamp: startMillis + (index + 1) * DAY_MS - 1,
+      open,
+      high: Math.max(open, close),
+      low: Math.min(open, close),
+      close,
+      volume: 10000,
+      estimatedNotionalVolume: close * 10000,
+    };
+  });
+}
+
+test('提供日 K 时 30d 长周期趋势使用日 K 计算', () => {
+  // 5m 数据：持续上行（但只有 7 天 5m 数据，不足以覆盖 30d 长周期）
+  const fiveMinCloses = Array.from({ length: 7 * 288 }, (_, i) => 100 * Math.exp(i * 0.0005));
+  // 日 K 数据：30 天持续上行（与 5m 方向一致）
+  const dailyCloses = Array.from({ length: 35 }, (_, i) => 100 * Math.exp(i * 0.005));
+  const profile = buildTrendProfile({
+    symbol: 'D',
+    timestamp: 7 * 288 * BAR,
+    bars: bars('D', fiveMinCloses),
+    dailyBars: dailyBars('D', dailyCloses),
+  });
+  // 带日 K 数据时应能正确识别长期趋势方向
+  assert.equal(profile.direction, 'up');
+  assert.ok(profile.score > 0, '日 K 上行趋势应得到正分');
 });

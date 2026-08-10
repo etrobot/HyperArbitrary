@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import type { AssetContext, MarketMetadata } from '../shared/types.js';
+import { DatabaseClient } from '../backend/src/db/client.js';
+import { MarketRepository } from '../backend/src/repositories/markets.js';
 import { buildTopVolumeRankings, impactSpreadBps } from '../backend/src/services/ranking.js';
 import { parseCandle, parseFunding } from '../backend/src/services/klineIngest.js';
 
@@ -89,4 +91,23 @@ test('limit 是上限，且可显式排除 only-isolated 市场', () => {
     allowOnlyIsolated: false,
   });
   assert.deepEqual(ranked.map((item) => [item.symbol, item.rank]), [['B', 1], ['A', 2]]);
+});
+
+test('当前日 K 准备可排除已下架市场，历史模式仍保留全集', () => {
+  const database = new DatabaseClient(':memory:');
+  try {
+    const insert = database.db.prepare(`
+      INSERT INTO markets
+        (symbol, market_type, sz_decimals, max_leverage, margin_table_id,
+         is_delisted, only_isolated, updated_at)
+      VALUES (?, 'perp', 2, 10, NULL, ?, 0, 1)
+    `);
+    insert.run('ACTIVE', 0);
+    insert.run('DELISTED', 1);
+    const repository = new MarketRepository(database);
+    assert.deepEqual(repository.allKnownSymbols(), ['ACTIVE', 'DELISTED']);
+    assert.deepEqual(repository.allKnownSymbols({ includeDelisted: false }), ['ACTIVE']);
+  } finally {
+    database.close();
+  }
 });

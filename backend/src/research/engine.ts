@@ -31,6 +31,8 @@ import { structuredLog } from '../util/structuredLog.js';
 export interface ResearchSeries {
   symbol: string;
   bars: CandleBar[];
+  /** 日 K 数据，用于 30d 长周期趋势特征计算。可选，缺失时回退到 5m bar。 */
+  dailyBars?: CandleBar[];
 }
 
 export interface RollingResearchOptions {
@@ -200,7 +202,7 @@ function orientPairAxis(axis: PairAxis, reverse: boolean): PairAxis {
   return { ...axis, leader: axis.follower, follower: axis.leader, x: axis.y, y: axis.x };
 }
 
-function trendAdjustmentFor(pair: PairAxis, seriesMap: Map<string, CandleBar[]>, asOf?: number, cache?: Map<string, TrendProfile>): number {
+function trendAdjustmentFor(pair: PairAxis, seriesMap: Map<string, CandleBar[]>, dailySeriesMap?: Map<string, CandleBar[]>, asOf?: number, cache?: Map<string, TrendProfile>): number {
   const followerBars = seriesMap.get(pair.follower);
   const leaderBars = seriesMap.get(pair.leader);
   const last = pair.timestamps.at(-1);
@@ -210,7 +212,8 @@ function trendAdjustmentFor(pair: PairAxis, seriesMap: Map<string, CandleBar[]>,
     const key = `${symbol}\u0000${cutoff}`;
     const cached = cache?.get(key);
     if (cached) return cached;
-    const profile = buildTrendProfile({ symbol, timestamp: cutoff, bars: bars.filter((bar) => bar.timestamp <= cutoff) });
+    const dailyBars = dailySeriesMap?.get(symbol)?.filter((bar) => bar.timestamp <= cutoff);
+    const profile = buildTrendProfile({ symbol, timestamp: cutoff, bars: bars.filter((bar) => bar.timestamp <= cutoff), dailyBars });
     cache?.set(key, profile);
     return profile;
   };
@@ -531,6 +534,7 @@ export function runResearch(input: {
   const config = { ...DEFAULT_RESEARCH_CONFIG, ...input.config };
   const seed = input.seed ?? 1;
   const seriesMap = new Map(input.series.map((s) => [s.symbol, s.bars]));
+  const dailySeriesMap = new Map(input.series.filter((s) => s.dailyBars?.length).map((s) => [s.symbol, s.dailyBars!]));
   const trendCache = new Map<string, TrendProfile>();
   const timed = <T>(stage: string, operation: () => T): T => {
     const started = performance.now();
@@ -563,7 +567,7 @@ export function runResearch(input: {
   const { observations, hypothesisCount, fdrPassedCount, permutationPassedCount, validationPassedCount } = scanFold({ slices, config, seed, profile: input.profile });
   const rankedPairs: PairResearchResult[] = observations
     .map((candidate) => {
-      const trendAdjustment = trendAdjustmentFor(candidate.axis, seriesMap, undefined, trendCache);
+      const trendAdjustment = trendAdjustmentFor(candidate.axis, seriesMap, dailySeriesMap, undefined, trendCache);
       const score = clamp(0.9 * foldCandidateScore(candidate, config) + 10 * clamp((trendAdjustment + 1) / 2, 0, 1), 0, 100);
       const timestamps = candidate.axis.timestamps;
       const first = timestamps[0] ?? 0; const last = timestamps.at(-1) ?? first;
@@ -702,6 +706,7 @@ export function runRollingResearch(input: {
   const useTrend = input.options?.trend ?? true;
 
   const seriesMap = new Map(input.series.map((s) => [s.symbol, s.bars]));
+  const dailySeriesMap = new Map(input.series.filter((s) => s.dailyBars?.length).map((s) => [s.symbol, s.dailyBars!]));
   const trendCache = new Map<string, TrendProfile>();
   // `lookbackBars` is the effective observation window for one research
   // estimate. Rolling folds also need their historical shift and an initial
@@ -833,7 +838,7 @@ export function runRollingResearch(input: {
         validationPassed: candidate.validationPassed,
         statisticallyValidated: candidate.statisticallyValidated,
       });
-      if (useTrend) agg.trendAdjustments.push(trendAdjustmentFor(candidate.axis, seriesMap, trainT, trendCache));
+      if (useTrend) agg.trendAdjustments.push(trendAdjustmentFor(candidate.axis, seriesMap, dailySeriesMap, trainT, trendCache));
       if (candidate.testX.length > candidate.lag + 2) {
         agg.testEdges.push(evaluate(candidate.testX, candidate.testY, candidate.lag).edge);
       }

@@ -258,10 +258,15 @@ async function handleJoint(
     portfolioStrategyVersion: PORTFOLIO_STRATEGY_VERSION,
     dataCutoff: endTime,
   }, async () => {
-    // 日 K 回补窗口覆盖到「当前已收盘日」之后一点，确保能写入最近完整日。
-    const dailyBackfillEnd = Math.max(endTime, Math.floor(now / DAY_MS) * DAY_MS + DAY_MS);
+    // 日 K exclusive end 对齐本次 as-of，而不是无条件追到今天：历史任务只补它真正需要的日期。
+    // 当前日内 as-of 会落到今天 UTC 00:00，因此最近目标仍是昨天的完整日 K。
+    const dailyBackfillEnd = Math.floor(universeAsOf / DAY_MS) * DAY_MS;
+    const currentDayStart = Math.floor(now / DAY_MS) * DAY_MS;
+    const includeDelistedDailyMarkets = dailyBackfillEnd < currentDayStart;
     if (doBackfill && needsDailyCandles && !hasExplicitSymbols) {
-      const dailySymbols = await resolveDailyBackfillSymbols(markets, marketData);
+      const dailySymbols = await resolveDailyBackfillSymbols(markets, marketData, {
+        includeDelisted: includeDelistedDailyMarkets,
+      });
       if (!dailySymbols.length) {
         throw new Error('没有可用于日 K 回补的合约列表；请先在 Markets 页刷新市场快照');
       }
@@ -273,6 +278,8 @@ async function handleJoint(
         includeDailyCandles: true,
         includeFunding: false,
       });
+      const dailyCacheHits = dailySummary.results.filter((row) => !row.error && !row.fetched).length;
+      const dailyFetches = dailySummary.results.filter((row) => row.fetched).length;
       structuredLog({
         level: dailySummary.failed ? 'warn' : 'info',
         module: 'optimizationApi',
@@ -283,6 +290,10 @@ async function handleJoint(
         failed: dailySummary.failed,
         completed: dailySummary.completed,
         dailyCandlesSaved: dailySummary.dailyCandlesSaved,
+        dailyCacheHits,
+        dailyFetches,
+        dailyBackfillEnd,
+        includeDelisted: includeDelistedDailyMarkets,
       });
     }
 
@@ -304,14 +315,41 @@ async function handleJoint(
 
     if (doBackfill) await ingest.backfillSymbols(symbolList, { startTime, endTime, minimumBars: 288 });
     const bars = history.candles(symbolList, startTime, endTime);
+    // 与 walk-forward 一致：个别合约 bar 不足/不新鲜时剔除，不因 49/50 拖垮整次任务。
     const readiness = inspectCandleReadiness({ bars, symbols: symbolList, requiredBars: 288, endTime });
-    if (!readiness.ready) {
-      throw new Error(`回补后行情仍不满足联合优化 bar 数量或新鲜度要求（就绪 ${readiness.symbols.filter((s) => s.enoughBars && s.fresh).length}/${symbolList.length}）`);
+    const readySymbols = readiness.symbols.filter((item) => item.enoughBars && item.fresh).map((item) => item.symbol);
+    const excluded = readiness.symbols
+      .filter((item) => !item.enoughBars || !item.fresh)
+      .map((item) => ({
+        symbol: item.symbol,
+        reason: !item.enoughBars ? 'insufficient_bars' : 'stale',
+        barCount: item.barCount,
+        staleByMs: item.staleByMs,
+      }));
+    if (readySymbols.length < 3) {
+      throw new Error(
+        `回补后就绪合约不足 3 个（就绪 ${readySymbols.length}/${symbolList.length}）；` +
+        `未就绪样例：${excluded.slice(0, 5).map((item) => `${item.symbol}:${item.reason}`).join(', ') || '无'}`,
+      );
     }
-    const series = buildSeries(history, symbolList, bars, startTime, endTime);
+    if (excluded.length) {
+      structuredLog({
+        level: 'warn',
+        module: 'optimizationApi',
+        stage: 'symbols_excluded',
+        operation: 'jointOptimization',
+        runId,
+        readyCount: readySymbols.length,
+        excludedCount: excluded.length,
+        excluded: excluded.slice(0, 20),
+      });
+    }
+    const readySet = new Set(readySymbols);
+    const readyBars = bars.filter((bar) => readySet.has(bar.symbol));
+    const series = buildSeries(history, readySymbols, readyBars, startTime, endTime);
     const coverage = computeCoverage({
-      rows: bars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })),
-      symbols: symbolList,
+      rows: readyBars.map((b) => ({ symbol: b.symbol, timestamp: b.timestamp, closeTimestamp: b.closeTimestamp })),
+      symbols: readySymbols,
       requestedStart: startTime,
       requestedEnd: endTime,
     });
@@ -327,13 +365,14 @@ async function handleJoint(
 async function resolveDailyBackfillSymbols(
   markets?: MarketRepository,
   marketData?: MarketDataService,
+  options?: { includeDelisted?: boolean },
 ): Promise<string[]> {
-  let known = markets?.allKnownSymbols() ?? [];
+  let known = markets?.allKnownSymbols(options) ?? [];
   if (known.length) return known;
   if (!marketData || !markets) return [];
   // 本地 markets 为空时先拉 meta 快照写入合约表；市场池排名仍由日 K as-of 决定，不是当前 Top50。
   await marketData.rankings(true);
-  known = markets.allKnownSymbols();
+  known = markets.allKnownSymbols(options);
   if (known.length) return known;
   const snapshot = await marketData.rankings();
   return snapshot.rankings.map((item) => item.symbol);

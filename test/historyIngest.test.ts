@@ -37,12 +37,13 @@ class FakeClient {
   candleCalls = 0;
   dailyCandleCalls = 0;
   fundingCalls = 0;
+  dailyAvailableFrom = new Map<string, number>();
 
   constructor(now: number) {
     this.now = now;
   }
 
-  async candleSnapshot(_symbol: string, startTime: number, endTime: number, interval = '5m'): Promise<unknown[]> {
+  async candleSnapshot(symbol: string, startTime: number, endTime: number, interval = '5m'): Promise<unknown[]> {
     const daily = interval === HYPERLIQUID_DAILY_CANDLE_INTERVAL;
     if (daily) this.dailyCandleCalls += 1;
     else this.candleCalls += 1;
@@ -50,6 +51,7 @@ class FakeClient {
     const rows: unknown[] = [];
     for (let timestamp = startTime; timestamp < endTime; timestamp += step) {
       if (timestamp >= this.now) break;
+      if (daily && timestamp < (this.dailyAvailableFrom.get(symbol) ?? 0)) continue;
       rows.push(candleRow(timestamp, step));
     }
     return daily ? rows : rows.slice(-HYPERLIQUID_CANDLE_HISTORY_BARS);
@@ -148,7 +150,102 @@ test('1d K 线独立回补、落表且重复执行幂等', async () => {
 
     const second = await ingest.backfillSymbols(['AAA'], options);
     assert.equal(second.dailyCandlesSaved, 0);
+    assert.equal(second.results[0]?.fetched, false);
     assert.equal(client.dailyCandleCalls, 1);
+  } finally {
+    database.close();
+  }
+});
+
+test('日 K exclusive end 对齐当前 UTC 日时，重复联合准备可跳过已覆盖市场', async () => {
+  // 模拟联合优化：end = 今天 00:00（已收盘日边界），墙钟在日中也不应要求「今天」日 K。
+  const dayStart = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const wallNow = dayStart + 14 * HOUR;
+  const { database, repository, client, ingest } = setup(wallNow);
+  try {
+    const startTime = dayStart - 7 * DAY_MS;
+    const options = {
+      startTime,
+      endTime: dayStart,
+      concurrency: 1,
+      requestGapMs: 0,
+      includeCandles: false,
+      includeDailyCandles: true,
+      includeFunding: false,
+    };
+    const first = await ingest.backfillSymbols(['AAA'], options);
+    assert.equal(first.dailyCandlesSaved, 7);
+    assert.equal(client.dailyCandleCalls, 1);
+    const second = await ingest.backfillSymbols(['AAA'], options);
+    assert.equal(second.dailyCandlesSaved, 0);
+    assert.equal(second.results[0]?.fetched, false);
+    assert.equal(client.dailyCandleCalls, 1);
+    assert.equal(repository.latestDailyCandleTimestamp('AAA'), dayStart - DAY_MS);
+  } finally {
+    database.close();
+  }
+});
+
+test('新上市或已下架市场的空白日 K 区间会持久化，重复任务不再请求同一窗口', async () => {
+  const dayStart = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const { database, repository, client, ingest } = setup(dayStart);
+  try {
+    const startTime = dayStart - 17 * DAY_MS;
+    const options = {
+      startTime,
+      endTime: dayStart,
+      concurrency: 1,
+      requestGapMs: 0,
+      includeCandles: false,
+      includeDailyCandles: true,
+      includeFunding: false,
+    };
+    client.dailyAvailableFrom.set('NEW', dayStart - 3 * DAY_MS);
+    client.dailyAvailableFrom.set('DELISTED', dayStart);
+
+    const first = await ingest.backfillSymbols(['NEW', 'DELISTED'], options);
+    assert.equal(first.dailyCandlesSaved, 3);
+    assert.equal(first.results.filter((row) => row.fetched).length, 2);
+    assert.equal(client.dailyCandleCalls, 2);
+    assert.equal(repository.countDailyCandles('NEW', startTime, dayStart), 3);
+    assert.equal(repository.countDailyCandles('DELISTED', startTime, dayStart), 0);
+
+    const second = await ingest.backfillSymbols(['NEW', 'DELISTED'], options);
+    assert.equal(second.dailyCandlesSaved, 0);
+    assert.ok(second.results.every((row) => row.fetched === false));
+    assert.equal(client.dailyCandleCalls, 2);
+
+    // 扩展到更早窗口后应只重新查询新覆盖范围，不能把负缓存当成永久上市时间。
+    const expanded = await ingest.backfillSymbols(['NEW'], { ...options, startTime: startTime - DAY_MS });
+    assert.equal(expanded.results[0]?.fetched, true);
+    assert.equal(client.dailyCandleCalls, 3);
+  } finally {
+    database.close();
+  }
+});
+
+test('5m tip 略旧时只从最新 bar 之后增量追，不从窗口起点重拉', async () => {
+  const now = alignedNow();
+  const { database, repository, client, ingest } = setup(now);
+  try {
+    const endTime = now;
+    const startTime = endTime - 48 * HOUR;
+    await ingest.backfillSymbols(['AAA'], { startTime, endTime, concurrency: 1, requestGapMs: 0, includeFunding: false });
+    assert.equal(client.candleCalls, 1);
+    // 删掉最末 3 根：bar 数仍 ≥ minimumBars，应只增量追 tip，而不是整窗 576 根重拉。
+    database.db.prepare('DELETE FROM candles WHERE symbol = ? AND timestamp >= ?').run('AAA', endTime - 3 * BAR);
+    const before = client.candleCalls;
+    const summary = await ingest.backfillSymbols(['AAA'], {
+      startTime,
+      endTime,
+      concurrency: 1,
+      requestGapMs: 0,
+      includeFunding: false,
+      minimumBars: 288,
+    });
+    assert.equal(client.candleCalls, before + 1);
+    assert.equal(summary.candlesSaved, 3);
+    assert.equal(repository.countCandles('AAA', startTime, endTime), 48 * BARS_PER_HOUR);
   } finally {
     database.close();
   }

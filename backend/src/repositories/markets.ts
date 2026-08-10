@@ -208,10 +208,15 @@ export class MarketRepository {
     return { snapshot, capturedAt: row.captured_at, ageMs: Math.max(0, asOf - row.captured_at) };
   }
 
-  /** 用于独立日 K 市场池回补的历史已知市场全集。 */
-  allKnownSymbols(): string[] {
+  /**
+   * 用于独立日 K 市场池回补的已知市场。
+   * 历史 walk-forward 默认保留下架市场；当前市场池准备可显式排除它们，
+   * 避免对已经停止交易的 symbol 每次重复请求一个必然为空的最新日 K 窗口。
+   */
+  allKnownSymbols(options?: { includeDelisted?: boolean }): string[] {
+    const where = options?.includeDelisted === false ? ' WHERE is_delisted = 0' : '';
     const rows = this.database.db
-      .prepare('SELECT symbol FROM markets ORDER BY symbol ASC')
+      .prepare(`SELECT symbol FROM markets${where} ORDER BY symbol ASC`)
       .all() as Array<{ symbol?: string }>;
     return rows.map((row) => row.symbol).filter((symbol): symbol is string => typeof symbol === 'string' && symbol.length > 0);
   }

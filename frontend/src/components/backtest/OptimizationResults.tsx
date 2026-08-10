@@ -38,7 +38,7 @@ export function OptimizationResults({ result }: Props) {
       <span className="text-[10px] font-mono text-muted">JOINT · seed {result.seed} · {new Date(result.completedAt).toLocaleString()}</span>
     </section>
 
-    {result.recommendationStatus === 'watch' && <div className="flex items-start gap-2 rounded-lg border border-accent-amber/40 bg-accent-amber/10 p-3 text-[11px] text-accent-amber"><AlertTriangle size={14} className="mt-0.5 shrink-0" /><ul className="list-disc pl-4 space-y-1">{result.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></div>}
+    {(result.recommendationStatus === 'watch' || result.recommendationStatus === 'insufficient_data') && <div className="flex items-start gap-2 rounded-lg border border-accent-amber/40 bg-accent-amber/10 p-3 text-[11px] text-accent-amber"><AlertTriangle size={14} className="mt-0.5 shrink-0" /><ul className="list-disc pl-4 space-y-1">{result.warnings.map((w, i) => <li key={i}>{w}</li>)}{result.eliminatedReasons.filter((r) => !result.warnings.includes(r)).map((r, i) => <li key={`e${i}`}>{r}</li>)}</ul></div>}
     {result.recommendationStatus === 'not_recommended' || result.recommendationStatus === 'failed' ? <div className="flex items-start gap-2 rounded-lg border border-accent-rose/40 bg-accent-rose/10 p-3 text-[11px] text-accent-rose"><XCircle size={14} className="mt-0.5 shrink-0" /><ul className="list-disc pl-4 space-y-1">{result.eliminatedReasons.map((r, i) => <li key={i}>{r}</li>)}{result.warnings.map((w, i) => <li key={`w${i}`}>{w}</li>)}</ul></div> : null}
 
     <section className="border border-hairline bg-surface-card rounded-xl overflow-hidden">

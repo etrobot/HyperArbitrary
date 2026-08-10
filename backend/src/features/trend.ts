@@ -1,5 +1,5 @@
 /**
- * 5m 多尺度趋势状态模块（Phase 4）。
+ * 5m + 日K 混合多尺度趋势状态模块（Phase 4）。
  *
  * 设计原则（docs/STRATEGY.md）：
  * - 连续特征，不使用脆弱的多层硬阈值。
@@ -8,11 +8,20 @@
  *   因此这里天然无未来数据。
  * - 样本不足返回 unknown，不凭空扣分。
  * - 阈值集中在 `TREND_THRESHOLDS`（带配置版本），便于用历史分布重新校准。
+ *
+ * 数据源分工：
+ * - 短周期（24h / 72h 收益、波动、量能）→ 5m bar
+ * - 中周期（7d / 14d 斜率与 R²）→ 5m bar
+ * - 长周期（30d 斜率、回撤、区间位置、结构）→ 日 K bar
+ *   调用方通过 `dailyBars` 传入日 K 数据；缺失时回退到 5m bar 计算。
  */
 import {
   BARS_PER_HOUR,
   TREND_BASELINE_BARS,
   TREND_CONFIG_VERSION,
+  TREND_DAILY_LONG,
+  TREND_DAILY_MIN_SAMPLES,
+  TREND_DAILY_STRUCTURE,
   TREND_LONG_BARS,
   TREND_MEDIUM_BARS,
   TREND_MIN_SAMPLES,
@@ -111,6 +120,7 @@ function maxDrawdown(closes: number[]): number {
 export function computeTrendFeatures(input: {
   symbol: string;
   bars: CandleBar[];
+  dailyBars?: CandleBar[];
   funding?: FundingBar[];
 }): TrendFeatures {
   const closes = [...input.bars].sort((a, b) => a.timestamp - b.timestamp).map((b) => b.close);
@@ -130,21 +140,99 @@ export function computeTrendFeatures(input: {
   const retsTail = (n: number): number[] => retsAll.slice(Math.max(0, retsAll.length - n));
   const bars = (n: number): number[] => tail(TREND_BASELINE_BARS).slice(-n);
 
+  // ---- 短周期（5m bar） ----
   const short24 = TREND_SHORT_BARS[0];
   const short72 = TREND_SHORT_BARS[1];
   const ret24h = closes.length > short24 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 1 - short24]!) : 0;
   const ret72h = closes.length > short72 ? Math.log(closes[closes.length - 1]! / closes[closes.length - 1 - short72]!) : 0;
   const vol24h = stdev(retsTail(short24));
   const vol72h = stdev(retsTail(short72));
-  const logCloses30d = bars(TREND_LONG_BARS).map((c) => Math.log(c));
-  const slope30d = olsSlope(logCloses30d).slope * BARS_PER_HOUR;
+  const wins24 = tail(short24); const wins72 = tail(short72);
+
+  // ---- 中周期（5m bar） ----
   const slope7dRaw = olsSlope(bars(TREND_MEDIUM_BARS[0]!).map((c) => Math.log(c)));
   const slope14dRaw = olsSlope(bars(TREND_MEDIUM_BARS[1]!).map((c) => Math.log(c)));
-  const window = tail(TREND_LONG_BARS);
-  const windowHigh = Math.max(...window);
-  const windowLow = Math.min(...window);
-  const drawdown30d = maxDrawdown(window);
-  const rangePosition = windowHigh > windowLow ? (closes[closes.length - 1]! - windowLow) / (windowHigh - windowLow) : 0.5;
+
+  // ---- 长周期（优先使用日 K，回退 5m） ----
+  const dailyCloses: number[] = input.dailyBars?.length
+    ? [...input.dailyBars].sort((a, b) => a.timestamp - b.timestamp).map((b) => b.close)
+    : [];
+  const hasDaily = dailyCloses.length >= TREND_DAILY_MIN_SAMPLES;
+
+  let slope30d: number;
+  let drawdown30d: number;
+  let rangePosition: number;
+  let timeSinceHigh30d: number;
+  let midCrossings: number;
+  let pullbackSegments: number;
+
+  if (hasDaily) {
+    // 30d 日 K 斜率 → 转换为每小时坡度以对齐阈值
+    const dailyTail = dailyCloses.slice(-TREND_DAILY_LONG);
+    const logDaily = dailyTail.map((c) => Math.log(c));
+    slope30d = olsSlope(logDaily).slope * 24; // 24 小时/日
+
+    drawdown30d = maxDrawdown(dailyTail);
+    const dailyHigh = Math.max(...dailyTail);
+    const dailyLow = Math.min(...dailyTail);
+    rangePosition = dailyHigh > dailyLow ? (dailyTail.at(-1)! - dailyLow) / (dailyHigh - dailyLow) : 0.5;
+
+    // 距 30d 高点的小时数
+    let barsSinceHigh = 0;
+    for (let i = dailyTail.length - 1; i >= 0; i -= 1) {
+      if (at(dailyTail, i) >= dailyHigh * 0.999) { barsSinceHigh = dailyTail.length - 1 - i; break; }
+    }
+    timeSinceHigh30d = barsSinceHigh * 24; // 日 → 小时
+
+    // 14d 日 K 结构
+    const dailyStruct = dailyCloses.slice(-TREND_DAILY_STRUCTURE);
+    const sMid = mean(dailyStruct);
+    let sCrossings = 0;
+    for (let i = 1; i < dailyStruct.length; i += 1) {
+      const prev = at(dailyStruct, i - 1) - sMid; const curr = at(dailyStruct, i) - sMid;
+      if (prev * curr < 0) sCrossings += 1;
+    }
+    midCrossings = sCrossings;
+    let sPullbacks = 0;
+    for (let i = 1; i < dailyStruct.length; i += 1) {
+      const prev = at(dailyStruct, i - 1); const curr = at(dailyStruct, i);
+      if (prev < sMid && curr >= sMid) sPullbacks += 1;
+    }
+    pullbackSegments = sPullbacks;
+  } else {
+    // 回退到 5m bar 计算
+    const logCloses30d = bars(TREND_LONG_BARS).map((c) => Math.log(c));
+    slope30d = olsSlope(logCloses30d).slope * BARS_PER_HOUR;
+    const window = tail(TREND_LONG_BARS);
+    const windowHigh = Math.max(...window);
+    const windowLow = Math.min(...window);
+    drawdown30d = maxDrawdown(window);
+    rangePosition = windowHigh > windowLow ? (closes[closes.length - 1]! - windowLow) / (windowHigh - windowLow) : 0.5;
+
+    let barsSinceHigh = 0;
+    for (let i = window.length - 1; i >= 0; i -= 1) {
+      if (at(window, i) >= windowHigh * 0.999) { barsSinceHigh = window.length - 1 - i; break; }
+    }
+    timeSinceHigh30d = barsSinceHigh / BARS_PER_HOUR;
+
+    // 14d 5m 结构
+    const structure = tail(TREND_STRUCTURE_BARS);
+    const sMid = mean(structure);
+    let sCrossings = 0;
+    for (let i = 1; i < structure.length; i += 1) {
+      const prev = at(structure, i - 1) - sMid; const curr = at(structure, i) - sMid;
+      if (prev * curr < 0) sCrossings += 1;
+    }
+    midCrossings = sCrossings;
+    let sPullbacks = 0;
+    for (let i = 1; i < structure.length; i += 1) {
+      const prev = at(structure, i - 1); const curr = at(structure, i);
+      if (prev < sMid && curr >= sMid) sPullbacks += 1;
+    }
+    pullbackSegments = sPullbacks;
+  }
+
+  // ---- 量能（始终使用 5m bar） ----
   const baseline = bars(TREND_BASELINE_BARS);
   const volumeRatio72h = baseline.length && vols.length
     ? mean(vols.slice(-short72)) / Math.max(1e-12, mean(vols.slice(-Math.min(TREND_BASELINE_BARS, vols.length))))
@@ -152,24 +240,6 @@ export function computeTrendFeatures(input: {
   const baselineRets = returns(baseline);
   const volRatio72h = stdev(baselineRets) > 1e-9 ? stdev(retsTail(short72)) / stdev(baselineRets) : 0;
 
-  // 结构：中轴穿越 + 独立回调段（窗口=14d）
-  const structure = tail(TREND_STRUCTURE_BARS);
-  const mid = mean(structure);
-  let midCrossings = 0;
-  for (let i = 1; i < structure.length; i += 1) {
-    const prev = at(structure, i - 1) - mid; const curr = at(structure, i) - mid;
-    if (prev * curr < 0) midCrossings += 1;
-  }
-  let pullbackSegments = 0;
-  for (let i = 1; i < structure.length; i += 1) {
-    const prev = at(structure, i - 1); const curr = at(structure, i);
-    if (prev < mid && curr >= mid) pullbackSegments += 1;
-  }
-  let timeSinceHigh30d = 0;
-  for (let i = window.length - 1; i >= 0; i -= 1) {
-    if (at(window, i) >= windowHigh * 0.999) { timeSinceHigh30d = (window.length - 1 - i) / BARS_PER_HOUR; break; }
-  }
-  const wins24 = tail(short24); const wins72 = tail(short72);
   const fundingRates = (input.funding ?? []).map((f) => f.fundingRate);
   const fundingExtreme = fundingRates.length ? Math.max(...fundingRates.map(Math.abs)) : 0;
 
@@ -248,6 +318,7 @@ export function buildTrendProfile(input: {
   symbol: string;
   timestamp: number;
   bars: CandleBar[];
+  dailyBars?: CandleBar[];
   funding?: FundingBar[];
 }): TrendProfile {
   if ((input.bars ?? []).length < TREND_MIN_SAMPLES) {

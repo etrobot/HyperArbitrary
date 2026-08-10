@@ -8,12 +8,15 @@
  *  - 配对最早从 selectionStart（researchEnd 的下一根 bar）生效。
  */
 import {
+  BARS_PER_DAY,
+  DAY_MS,
   DEFAULT_JOINT_COST_SCENARIOS_BPS,
   JOINT_OBJECTIVE_VERSION,
   PORTFOLIO_STRATEGY_VERSION,
   RESEARCH_STRATEGY_VERSION,
   SCREENING_PERMUTATIONS,
   TREND_CONFIG_VERSION,
+  TOTAL_HISTORY_DAYS,
 } from '../../../shared/constants.js';
 import type {
   JointFoldMetric,
@@ -31,9 +34,9 @@ import type { ResearchSeries } from '../research/engine.js';
 import { runResearch } from '../research/engine.js';
 import { buildBacktestContext } from '../backtest/context.js';
 import { runPortfolioBacktest } from '../backtest/portfolioEngine.js';
-import { selectionObjective, trialMetric as toTrialMetric } from './objective.js';
+import { recommendationStatus, selectionObjective, trialMetric as toTrialMetric } from './objective.js';
 import { applyParams, clampValue, applyResearchParams, validateResearchAxes, generateResearchCandidates, researchSignature, cheapResearchScore } from './searchSpace.js';
-import { buildSplitSchedule, type SplitSchedule } from './timeSeriesSplitter.js';
+import { buildSplitSchedule, maxFeasibleResearchBars, type SplitSchedule } from './timeSeriesSplitter.js';
 import { createRng } from '../util/rng.js';
 import { structuredLog } from '../util/structuredLog.js';
 
@@ -113,22 +116,46 @@ export function runJointOptimization(input: JointOptimizationInput): JointOptimi
 
   // ---- 校验与切分 ----
   progress(0.01, 'validating');
-  const axisErrors = validateResearchAxes(input.researchAxes, input.baseResearchConfig);
+  const fitWarnings: string[] = [];
+  const timestamps = Array.from(new Set(input.series.flatMap((s) => s.bars.map((b) => b.timestamp)))).sort((a, b) => a - b);
+  const splitOpts = {
+    innerFolds: input.validation.innerFolds,
+    finalTestRatio: input.validation.finalTestRatio,
+  };
+  const feasibleLookback = maxFeasibleResearchBars(timestamps.length, splitOpts);
+  const { researchAxes, baseResearchConfig, requiredResearchBars } = fitResearchAxesToHistory({
+    axes: input.researchAxes,
+    base: input.baseResearchConfig,
+    feasibleLookback,
+    warnings: fitWarnings,
+  });
+  if (feasibleLookback < requiredResearchBars) {
+    const haveDays = (timestamps.length / BARS_PER_DAY).toFixed(1);
+    const needDays = (requiredResearchBars / BARS_PER_DAY).toFixed(1);
+    const fitDays = (feasibleLookback / BARS_PER_DAY).toFixed(1);
+    const suggestedStart = new Date((timestamps.at(-1) ?? Date.now()) - TOTAL_HISTORY_DAYS * DAY_MS)
+      .toISOString()
+      .slice(0, 10);
+    return failedResult(
+      input,
+      seed,
+      `数据不足：当前约 ${haveDays} 天（${timestamps.length} bars），嵌套验证后第 0 折最多容纳 lookback≈${fitDays} 天；` +
+      `研究轴/配置要求至少 ${needDays} 天。请把开始日期调到 ${suggestedStart} 或更早，或缩小 lookbackBars / 减少 innerFolds。` +
+      `当前下载归档为 1h 数据，不能替代本策略所需的 5m bars`,
+      input.progress,
+      'insufficient_data',
+    );
+  }
+  const axisErrors = validateResearchAxes(researchAxes, baseResearchConfig);
   if (axisErrors.length) {
     return failedResult(input, seed, `研究参数校验失败：${axisErrors.join('；')}`, input.progress);
   }
-  const timestamps = Array.from(new Set(input.series.flatMap((s) => s.bars.map((b) => b.timestamp)))).sort((a, b) => a - b);
-  const lookbackAxis = input.researchAxes.find((a) => a.key === 'lookbackBars');
-  const requiredResearchBars = lookbackAxis ? lookbackAxis.max : input.baseResearchConfig.lookbackBars;
   let schedule: SplitSchedule;
   try {
-    schedule = buildSplitSchedule(timestamps, {
-      innerFolds: input.validation.innerFolds,
-      finalTestRatio: input.validation.finalTestRatio,
-      requiredResearchBars,
-    });
+    schedule = buildSplitSchedule(timestamps, { ...splitOpts, requiredResearchBars });
   } catch (error) {
-    return failedResult(input, seed, `数据不足：${error instanceof Error ? error.message : String(error)}`, input.progress, 'insufficient_data');
+    const message = error instanceof Error ? error.message : String(error);
+    return failedResult(input, seed, message.startsWith('数据不足') ? message : `数据不足：${message}`, input.progress, 'insufficient_data');
   }
 
   // ---- 缓存 ----
@@ -148,7 +175,7 @@ export function runJointOptimization(input: JointOptimizationInput): JointOptimi
 
   // ---- 阶段 A：研究候选生成 ----
   progress(0.05, 'sampling_research', { count: input.budget.maxResearchCandidates });
-  const candidates = generateResearchCandidates(input.baseResearchConfig, input.researchAxes, input.budget.maxResearchCandidates, seed);
+  const candidates = generateResearchCandidates(baseResearchConfig, researchAxes, input.budget.maxResearchCandidates, seed);
   const candidateResults: CandPair[] = candidates.map((config, index) => ({
     index, config, signature: researchSignature(config),
     status: 'screened_out', cheapScore: null, robustScore: null, pairStability: null,
@@ -290,7 +317,7 @@ export function runJointOptimization(input: JointOptimizationInput): JointOptimi
   progress(1, 'completed');
 
   // ---- 组装结果与推荐状态 ----
-  const warnings: string[] = [];
+  const warnings: string[] = [...fitWarnings];
   const eliminatedReasons = candidateResults.filter((c) => c.eliminationReason).map((c) => `${c.signature}: ${c.eliminationReason}`);
   if (!winner) {
     warnings.push('没有候选通过全部硬约束，未输出推荐参数');
@@ -300,13 +327,15 @@ export function runJointOptimization(input: JointOptimizationInput): JointOptimi
   if (test && test.tradeCount < 1) warnings.push('最终测试窗无交易，无法独立复核');
   if (test && !winner) warnings.push('测试窗未运行或未参与选择');
 
-  const status = recommendationStatusCalc({
-    validFoldCount: winner ? winner.eval.bestFolds.length : 0,
+  const status = recommendationStatus({
+    // 运行到这里说明 schedule 已成功形成；无 winner 是候选不合格，不是数据折缺失。
+    validFoldCount: winner ? winner.eval.bestFolds.length : schedule.folds.length,
     minValidFolds: input.validation.minValidFolds,
     test,
-    eliminated: winner ? winner.eval.eliminated : 'no eligible candidate',
-    warnings,
-    failed: false,
+    eliminatedReason: winner ? winner.eval.eliminated : 'no eligible candidate',
+    // 拟合提示不计入 watch；仅业务警告影响推荐状态
+    warnings: warnings.filter((w) => !w.startsWith('已按可用历史')),
+    computationalFailure: false,
   });
 
   const foldMetrics: JointFoldMetric[] = winner ? winner.eval.bestFolds.map((f) => ({ ...f })) : [];
@@ -413,13 +442,61 @@ function failsHard(input: {
   return null;
 }
 
-function recommendationStatusCalc(input: { validFoldCount: number; minValidFolds: number; test: TrialMetric | null; eliminated: string | null; warnings: string[]; failed: boolean }): JointOptimizationResult['recommendationStatus'] {
-  if (input.failed) return 'failed';
-  if (input.validFoldCount < input.minValidFolds) return 'insufficient_data';
-  if (input.eliminated) return 'not_recommended';
-  if (!input.test || input.test.tradeCount < 1) return 'not_recommended';
-  if (input.warnings.length > 0) return 'watch';
-  return 'recommended';
+/** 将 lookback / overlap 轴钳到嵌套折可容纳的历史长度，兼容旧请求中的过长轴与当前 2–3 天默认轴。 */
+function fitResearchAxesToHistory(input: {
+  axes: ResearchOptimizationAxis[];
+  base: ResearchConfig;
+  feasibleLookback: number;
+  warnings: string[];
+}): { researchAxes: ResearchOptimizationAxis[]; baseResearchConfig: ResearchConfig; requiredResearchBars: number } {
+  const researchAxes = input.axes.map((axis) => ({ ...axis }));
+  let baseResearchConfig = { ...input.base };
+  const lookbackAxis = researchAxes.find((axis) => axis.key === 'lookbackBars');
+  if (lookbackAxis) {
+    const step = Math.max(1, lookbackAxis.step);
+    let max = lookbackAxis.min;
+    for (let value = lookbackAxis.min; value <= Math.min(lookbackAxis.max, input.feasibleLookback) + 1e-9; value += step) {
+      max = value;
+    }
+    if (max < lookbackAxis.max) {
+      input.warnings.push(
+        `已按可用历史将 lookbackBars 上限从 ${lookbackAxis.max} 钳制到 ${max}` +
+        `（约 ${(max / BARS_PER_DAY).toFixed(1)} 天；第 0 折最多 ${input.feasibleLookback} 根）`,
+      );
+      lookbackAxis.max = max;
+    }
+    if (baseResearchConfig.lookbackBars > lookbackAxis.max) {
+      baseResearchConfig = { ...baseResearchConfig, lookbackBars: lookbackAxis.max };
+    }
+  } else if (baseResearchConfig.lookbackBars > input.feasibleLookback && input.feasibleLookback > 0) {
+    input.warnings.push(
+      `已按可用历史将 base lookbackBars 从 ${baseResearchConfig.lookbackBars} 钳制到 ${input.feasibleLookback}`,
+    );
+    baseResearchConfig = { ...baseResearchConfig, lookbackBars: input.feasibleLookback };
+  }
+
+  const effectiveLookback = lookbackAxis ? lookbackAxis.max : baseResearchConfig.lookbackBars;
+  const overlapAxis = researchAxes.find((axis) => axis.key === 'minOverlapBars');
+  if (overlapAxis) {
+    const maxLag = researchAxes.find((axis) => axis.key === 'maxLagBars')?.max ?? baseResearchConfig.maxLagBars;
+    const overlapCap = Math.max(1, effectiveLookback - maxLag - 2);
+    if (overlapAxis.max > overlapCap) {
+      const step = Math.max(1, overlapAxis.step);
+      let max = overlapAxis.min;
+      for (let value = overlapAxis.min; value <= Math.min(overlapAxis.max, overlapCap) + 1e-9; value += step) {
+        max = value;
+      }
+      if (max < overlapAxis.min) max = Math.min(overlapAxis.min, overlapCap);
+      overlapAxis.max = Math.max(overlapAxis.min, Math.min(overlapAxis.max, max));
+      if (overlapAxis.min > overlapAxis.max) overlapAxis.min = overlapAxis.max;
+    }
+    if (baseResearchConfig.minOverlapBars > overlapAxis.max) {
+      baseResearchConfig = { ...baseResearchConfig, minOverlapBars: overlapAxis.max };
+    }
+  }
+
+  const requiredResearchBars = lookbackAxis ? lookbackAxis.max : baseResearchConfig.lookbackBars;
+  return { researchAxes, baseResearchConfig, requiredResearchBars };
 }
 
 function failedResult(input: JointOptimizationInput, seed: number, reason: string, reportProgress?: (f: number, s: JointOptimizationStage, d?: Record<string, unknown>) => void, status: JointOptimizationResult['recommendationStatus'] = 'failed'): JointOptimizationResult {
