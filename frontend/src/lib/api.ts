@@ -11,6 +11,12 @@ import type {
   PairResearchResult,
   PortfolioBacktestConfig,
   PortfolioBacktestResult,
+  OffHoursConfig,
+  OffHoursRunRequest,
+  OffHoursRunView,
+  OffHoursSymbolInfo,
+  OffHoursOptimizationRequest,
+  OffHoursOptimizationRunView,
   WalkForwardBacktestRequest,
   WalkForwardRunView,
   WalkForwardBacktestResult,
@@ -34,6 +40,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 export const fetchMarkets = () => request<MarketRankingSnapshot>('/markets');
 export const fetchCandles = (symbol: string, hours = 72) => request<CandleBar[]>(`/data/candles?symbol=${encodeURIComponent(symbol)}&hours=${hours}`);
+/** 指定历史区间的 5m K 线；休市偏离页要回看具体某一段，不能只按"最近 N 小时"取。 */
+export const fetchCandleRange = (symbol: string, start: number, end: number) =>
+  request<CandleBar[]>(`/data/candles?symbol=${encodeURIComponent(symbol)}&start=${start}&end=${end}`);
 export const createBackfillRun = (days = DEFAULT_BACKFILL_DAYS, symbols?: string[]) => request<BackfillRun>('/data/backfill/runs', { method: 'POST', body: JSON.stringify({ days, symbols }) });
 export const fetchBackfillRun = (id: string) => request<BackfillRun>(`/data/backfill/runs/${id}`);
 export const cancelBackfillRun = (id: string) => request<{ id: string; status: string }>(`/data/backfill/runs/${id}/cancel`, { method: 'POST' });
@@ -174,6 +183,66 @@ export async function waitForJointOptimization(
     await new Promise((resolve) => setTimeout(resolve, 500));
     try {
       const run = await fetchJointOptimizationRun(id);
+      failures = 0;
+      onUpdate(run);
+      if (['completed', 'failed', 'cancelled'].includes(run.status)) return run;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 6) throw error;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 休市偏离
+// ---------------------------------------------------------------------------
+
+export const fetchOffHoursSymbols = () => request<OffHoursSymbolInfo[]>('/offhours/symbols');
+export const fetchOffHoursDefaultConfig = () => request<OffHoursConfig>('/offhours/config/default');
+export const createOffHoursRun = (input: OffHoursRunRequest) =>
+  request<OffHoursRunView>('/offhours/runs', { method: 'POST', body: JSON.stringify(input) });
+export const fetchOffHoursRun = (id: string) => request<OffHoursRunView>(`/offhours/runs/${id}`);
+export const fetchLatestOffHoursRun = () => request<OffHoursRunView | null>('/offhours/runs/latest');
+export const cancelOffHoursRun = (id: string) =>
+  request<{ id: string; status: string }>(`/offhours/runs/${id}/cancel`, { method: 'POST' });
+
+export const createOffHoursOptimizationRun = (input: OffHoursOptimizationRequest) =>
+  request<OffHoursOptimizationRunView>('/offhours/optimization/runs', { method: 'POST', body: JSON.stringify(input) });
+export const fetchOffHoursOptimizationRun = (id: string) =>
+  request<OffHoursOptimizationRunView>(`/offhours/optimization/runs/${id}`);
+export const fetchLatestOffHoursOptimization = () =>
+  request<OffHoursOptimizationRunView | null>('/offhours/optimization/runs/latest');
+export const cancelOffHoursOptimizationRun = (id: string) =>
+  request<{ id: string; status: string }>(`/offhours/optimization/runs/${id}/cancel`, { method: 'POST' });
+
+export async function waitForOffHours(
+  id: string,
+  onUpdate: (run: OffHoursRunView) => void,
+): Promise<OffHoursRunView> {
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const run = await fetchOffHoursRun(id);
+      failures = 0;
+      onUpdate(run);
+      if (['completed', 'failed', 'cancelled'].includes(run.status)) return run;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 6) throw error;
+    }
+  }
+}
+
+export async function waitForOffHoursOptimization(
+  id: string,
+  onUpdate: (run: OffHoursOptimizationRunView) => void,
+): Promise<OffHoursOptimizationRunView> {
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const run = await fetchOffHoursOptimizationRun(id);
       failures = 0;
       onUpdate(run);
       if (['completed', 'failed', 'cancelled'].includes(run.status)) return run;

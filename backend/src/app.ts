@@ -30,6 +30,11 @@ import { WalkForwardRepository } from './repositories/walkForward.js';
 import { AssetCtxArchiveProvider } from './services/assetCtxArchive.js';
 import { WalkForwardManager } from './services/walkForwardManager.js';
 import { createWalkForwardRouter } from './api/walkForward.js';
+import { OffHoursRunRepository } from './repositories/offHours.js';
+import { OffHoursOptimizationRepository } from './repositories/offHoursOptimization.js';
+import { OffHoursManager } from './services/offHoursManager.js';
+import { StockDailyRepository, StockQuoteClient, StockQuoteService } from './services/stockQuotes.js';
+import { createOffHoursRouter } from './api/offhours.js';
 
 export interface AppServices {
   database: DatabaseClient;
@@ -45,6 +50,7 @@ export interface AppServices {
   backfills: BackfillManager;
   pipelines: PipelineManager;
   walkForward: WalkForwardManager;
+  offHours: OffHoursManager;
 }
 
 export function createServices(): AppServices {
@@ -100,6 +106,16 @@ export function createServices(): AppServices {
     }),
   );
   walkForward.resume();
+  const stockDaily = new StockDailyRepository(database);
+  const offHours = new OffHoursManager(
+    new OffHoursRunRepository(database),
+    new OffHoursOptimizationRepository(database),
+    history,
+    historyIngest,
+    new StockQuoteService(new StockQuoteClient(), stockDaily),
+    stockDaily,
+  );
+  offHours.resume();
   return {
     database,
     markets,
@@ -113,6 +129,7 @@ export function createServices(): AppServices {
     backfills,
     pipelines,
     walkForward,
+    offHours,
     // 调度器在没有 paper 账户时空转，因此默认装配是安全的。
     paperScheduler: config.paper.enabled
       ? new PaperTradingScheduler(paper, { intervalMs: config.paper.intervalMs })
@@ -132,6 +149,7 @@ export function createApp(services: AppServices): Express {
   app.use('/api/backtest', createBacktestRouter(services.history, services.historyIngest, services.backtestRuns));
   app.use('/api/pipeline', createPipelineRouter(services.pipelines));
   app.use('/api/walk-forward-backtest', createWalkForwardRouter(services.walkForward));
+  app.use('/api/offhours', createOffHoursRouter(services.offHours));
   app.use('/api/optimization', createOptimizationRouter(services.history, services.historyIngest, services.optimizations, services.markets, services.marketData));
   app.use('/api/paper', createPaperRouter(services.paper, services.paperScheduler));
   app.use('/api', (_request, response) => {

@@ -16,13 +16,21 @@ candles + funding_rates
   -> static portfolio backtest
   -> dynamic walk-forward backtest
   -> Paper Trading
+
+腾讯美股 usfqkline(day) -> stock_daily_candles
+
+stock_daily_candles（参照价 + 交易日历）
+  + candles（HIP-3 股票代币 5m）+ funding_rates
+  -> 休市段切分
+  -> 偏离与波动率统计
+  -> 核心仓 + 动态对冲回测 -> offhours_runs
 ```
 
 `metaAndAssetCtxs` 必须作为一次请求解析，因为 `universe` 与 `assetCtxs` 只按数组下标对齐。拆成两次请求会在上架或下架期间产生静默错配。
 
 ## 2. Schema 版本
 
-当前 `SCHEMA_VERSION = 16`。启动时优先要求完全匹配；从 v15 到 v16 仅允许轻量原地迁移（`CREATE TABLE IF NOT EXISTS` 新增联合优化明细表，不改既有表结构），更旧版本仍拒绝启动并要求显式重建。
+当前 `SCHEMA_VERSION = 18`。启动时优先要求完全匹配；从 v15 起允许轻量原地迁移（`CREATE TABLE IF NOT EXISTS` 只新增表，不改既有表结构：v16 加联合优化明细表，v17 加正股日 K 与休市偏离任务表，v18 加休市参数优化任务表），更旧版本仍拒绝启动并要求显式重建。
 
 5m candle 已是独立的当前表结构：
 
@@ -91,10 +99,24 @@ estimated_notional_volume = volume * (high + low + close) / 3
 
 5m candle 不改变资金费率结算频率：回测和 Paper Trading 只在 UTC 整点处理一次。双腿任一小时样本缺失时不回填当前值，也不推进该持仓的 `funding_settled_through`。
 
+## 6.1 正股日 K
+
+### `stock_daily_candles`
+
+```text
+PRIMARY KEY (ticker, trade_date)
+INDEX stock_daily_candles_date_idx (trade_date, ticker)
+```
+
+来源是腾讯美股 `usfqkline`（前复权），按**美东交易日**存储，不做 UTC 对齐——休市段的边界由交易日 + 美东时钟决定，与 `daily_candles` 的 UTC 自然日是两套口径，必须分表。`quote_code` 记录该 ticker 使用的接口代码（`usNVDA.OQ` / `usIBM.N`），便于回溯映射来源。
+
+常规时段尚未收盘时最后一根仍在变动，回补阶段直接跳过不落库；收盘之后再次回补会补上（upsert 幂等）。
+
+这张表同时充当**美股交易日历**：出现过的日期即交易日，周末与假日自然缺失。
+
 ## 7. 研究与回测运行
 
 ### `research_runs` / `backtest_runs`
-
 两张表保存异步任务的 `status`、`progress`、`stage`、`error`、配置 JSON、结果 JSON、`data_cutoff`、`dataset_version`、`strategy_version` 和 cache key。`latest` API 只返回最近一次 completed 且结果非空的任务，运行中或失败任务不会遮蔽上一次成功结果。
 
 研究结果 JSON 包含：
@@ -137,6 +159,25 @@ selection 只能在 `effectiveFrom` 之后开仓，不能把后来发现的配�
 - `paper_equity_snapshots`：每个已评估 5m bar 的账户权益。
 
 服务重启后账户和开放持仓从 SQLite 恢复；没有账户时调度器不会创建订单状态。
+
+## 9.1 休市偏离
+
+### `offhours_runs`
+
+`request_json` / `result_json.config` 会保存休市窗口以及组合调度参数：截面 `maxPositions`、
+账户级 `grossNotionalPct`、`takeProfit`、`stopLoss`、`maxHoldBars`。结果还包含组合实际峰值持仓和预留毛敞口，旧策略版本不会由 `latest` 恢复。
+
+请求配置、阶段（`stock_backfill` / `candle_backfill` / `analysis`）、进度、警告和完整结果 JSON 一起持久化。结果里包含逐段统计、成交明细、两条权益曲线（含对冲与不含对冲）以及 `datasetVersion`。
+
+`GET /api/offhours/runs/latest` 只返回 `status = completed` 且结果非空的任务，运行中或失败的任务不会覆盖最近一次可恢复结果。进程重启后遗留的 `queued` / `running` 任务不会自动续跑，启动时直接标记失败，避免前端一直空轮询。
+
+### `offhours_optimization_runs`
+
+休市策略参数优化任务独立保存：`request_json` 保存窗口、预算、启用的参数轴和成本压力场景；`result_json` 保存滚动验证折、独立测试窗、Top trials、敏感度与推荐配置。优化使用与 `offhours_runs` 相同的数据回补和交易状态机，但不会覆盖普通分析结果。`GET /api/offhours/optimization/runs/latest` 仅返回最近一次完整优化结果。
+
+`datasetVersion` 覆盖窗口区间、窗口口径、参照价口径、交易日列表以及每个标的的 bar 数与首尾时间——数据或口径任一变化都会得到不同版本。
+
+参数优化任务的状态也会持久化到 `offhours_optimization_runs`：`queued` / `running` / `completed` / `failed` / `cancelled` 均保留，超时统一记为 `failed`，用户取消记为 `cancelled`；后续不会用迟到的 Worker 结果覆盖终态。服务重启时遗留的运行中任务直接失败，避免页面永久轮询。
 
 ## 10. 覆盖率与可复现性
 

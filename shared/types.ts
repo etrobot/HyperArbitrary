@@ -1288,3 +1288,392 @@ export interface JointOptimizationResult {
   seed: number;
   completedAt: string;
 }
+
+// ---------------------------------------------------------------------------
+// 休市偏离（Hyperliquid 股票代币 vs 美股收盘价）
+// ---------------------------------------------------------------------------
+
+/** 仅用于标记快捷预设；`custom` 时以可编辑的起止时间为准。 */
+export type OffHoursWindowMode = 'full' | 'core_night' | 'custom';
+export type OffHoursReferenceMode = 'stock_close' | 'hl_session_close';
+
+/** 正股日 K；`tradeDate` 是美东交易日，不做 UTC 对齐。 */
+export interface StockDailyBar {
+  ticker: string;
+  tradeDate: string;
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+  volume: number;
+}
+
+export interface OffHoursConfig {
+  /** 当前起止时间对应的快捷预设；实际窗口由下方两个 ET 时间参数决定。 */
+  windowMode: OffHoursWindowMode;
+  /** 参照价所属交易日的窗口起点，美东时间 HH:mm。 */
+  windowStartEt: string;
+  /** 下一交易日的窗口终点，美东时间 HH:mm。 */
+  windowEndEt: string;
+  referenceMode: OffHoursReferenceMode;
+  /** 触发核心仓的偏离幅度（小数，0.05 = 5%） */
+  entryDeviation: number;
+  /** 回到参照价附近即全平的阈值 */
+  exitDeviation: number;
+  /** 每次价格移动多少触发一次对冲 */
+  hedgeStep: number;
+  /** 单次对冲规模，占核心仓比例 */
+  hedgeFraction: number;
+  /** 对冲仓最多覆盖核心仓多少 */
+  maxHedgeRatio: number;
+  maxCoreNotional: number;
+  /** 单标的总名义敞口上限（核心 + 对冲） */
+  maxNotional: number;
+  /** 截面评分后最多同时持有的标的数。 */
+  maxPositions: number;
+  /** 全组合预留毛名义敞口上限，占初始资金比例。 */
+  grossNotionalPct: number;
+  /** 核心仓方向收益止盈阈值。 */
+  takeProfit: number;
+  /** 核心仓方向收益止损阈值。 */
+  stopLoss: number;
+  /** 最长持有周期，5m bar 数。 */
+  maxHoldBars: number;
+  minExpectedEdge: number;
+  maxFunding: number;
+  minBarNotional: number;
+  feeRate: number;
+  slippageBps: number;
+  initialCapital: number;
+}
+
+export type OffHoursSessionStatus =
+  | 'ok'
+  | 'no_reference'
+  | 'no_bars'
+  | 'insufficient_bars'
+  | 'reference_mismatch';
+
+/** 一个休市段（前一交易日收盘 → 次一交易日开盘）的偏离路径统计。 */
+export interface OffHoursSessionStat {
+  symbol: string;
+  ticker: string;
+  /** 参照价所属交易日 */
+  sessionDate: string;
+  /** 休市段结束后开盘的交易日 */
+  nextTradeDate: string;
+  windowStart: number;
+  windowEnd: number;
+  status: OffHoursSessionStatus;
+  referencePrice: number | null;
+  stockClose: number | null;
+  nextOpen: number | null;
+  nextClose: number | null;
+  /** HL 在正股收盘时刻的价格，用于参照价一致性护栏 */
+  hlSessionClosePrice: number | null;
+  referenceMismatchPct: number | null;
+  barCount: number;
+  expectedBars: number;
+  coverage: number;
+  maxDeviationPct: number | null;
+  minDeviationPct: number | null;
+  maxAbsDeviationPct: number | null;
+  maxAbsDeviationAt: number | null;
+  /** 配置窗口最后一根 bar 的偏离 */
+  terminalDeviationPct: number | null;
+  /** 偏离增量的标准差（每 5m，百分点） */
+  deviationVolPct: number | null;
+  annualizedVolPct: number | null;
+  triggered: boolean;
+  firstTriggerAt: number | null;
+  firstTriggerDeviationPct: number | null;
+  /** 触发后是否在窗口结束前回到 exitDeviation 之内 */
+  reverted: boolean;
+  revertedAfterMs: number | null;
+  /** 触发方向上的最大不利延伸（百分点） */
+  maxAdverseExcursionPct: number | null;
+  nextOpenGapPct: number | null;
+  /** terminalDeviation − nextOpenGap：绝对值越大，说明休市偏离越是错价而非提前定价 */
+  unrealizedGapPct: number | null;
+}
+
+export type OffHoursFillAction =
+  | 'open_core'
+  | 'add_hedge'
+  | 'reduce_hedge'
+  | 'close_core'
+  | 'close_hedge';
+
+export type OffHoursExitReason = 'take_profit' | 'stop_loss' | 'max_hold' | 'reverted' | 'session_end';
+
+export interface OffHoursFill {
+  timestamp: number;
+  action: OffHoursFillAction;
+  /** +1 买入，-1 卖出 */
+  direction: 1 | -1;
+  size: number;
+  price: number;
+  notional: number;
+  fee: number;
+  slippage: number;
+  deviationPct: number;
+}
+
+export interface OffHoursTrade {
+  symbol: string;
+  ticker: string;
+  sessionDate: string;
+  /** 核心仓方向 */
+  side: 'long' | 'short';
+  entryTimestamp: number;
+  exitTimestamp: number;
+  entryDeviationPct: number;
+  /** 入场截面分：扣除退出阈值和预估往返成本后的绝对偏离边际。 */
+  entryScorePct: number;
+  /** 入场时在全部可交易候选中的截面排名（1 为最高）。 */
+  entryRank: number;
+  exitDeviationPct: number;
+  exitReason: OffHoursExitReason;
+  coreSize: number;
+  corePrice: number;
+  maxHedgeSize: number;
+  hedgeCount: number;
+  grossPnl: number;
+  fees: number;
+  slippage: number;
+  funding: number;
+  pnl: number;
+  /** 相对核心仓名义的收益率（%） */
+  returnPct: number;
+  holdBars: number;
+  fills: OffHoursFill[];
+}
+
+export interface OffHoursStrategyMetrics {
+  tradeCount: number;
+  winCount: number;
+  winRate: number | null;
+  grossPnl: number;
+  fees: number;
+  slippage: number;
+  funding: number;
+  totalPnl: number;
+  totalReturnPct: number;
+  maxDrawdownPct: number;
+  /** 逐段收益的 Sharpe，按交易日年化 */
+  sharpe: number | null;
+  avgHoldBars: number | null;
+  takeProfitExitCount: number;
+  stopLossExitCount: number;
+  maxHoldExitCount: number;
+  revertExitCount: number;
+  sessionEndExitCount: number;
+}
+
+export interface OffHoursPortfolioDiagnostics {
+  /** 所有休市段内出现过的最大同时持仓数。 */
+  maxConcurrentPositions: number;
+  /** 为开放仓位及其潜在对冲预留的毛名义敞口峰值。 */
+  maxReservedGrossNotional: number;
+  /** 配置对应的账户级毛名义敞口上限。 */
+  grossNotionalLimit: number;
+}
+
+export interface OffHoursEquityPoint {
+  timestamp: number;
+  sessionDate: string;
+  equity: number;
+  /** 同一套信号但完全不对冲的影子组合 */
+  noHedgeEquity: number;
+}
+
+export interface OffHoursSymbolSummary {
+  symbol: string;
+  ticker: string;
+  sessionCount: number;
+  usableSessionCount: number;
+  excludedSessions: Array<{ status: OffHoursSessionStatus; count: number }>;
+  meanMaxAbsDeviationPct: number | null;
+  medianMaxAbsDeviationPct: number | null;
+  p90MaxAbsDeviationPct: number | null;
+  meanAnnualizedVolPct: number | null;
+  triggeredSessionCount: number;
+  triggerRate: number | null;
+  revertRate: number | null;
+  meanAbsNextOpenGapPct: number | null;
+  /** corr(terminalDeviation, nextOpenGap)；接近 1 表示休市偏离是提前定价而非错价 */
+  gapCorrelation: number | null;
+  strategy: OffHoursStrategyMetrics;
+  noHedgeStrategy: OffHoursStrategyMetrics;
+}
+
+export interface OffHoursResult {
+  config: OffHoursConfig;
+  symbols: OffHoursSymbolSummary[];
+  sessions: OffHoursSessionStat[];
+  trades: OffHoursTrade[];
+  equity: OffHoursEquityPoint[];
+  portfolio: OffHoursStrategyMetrics;
+  noHedgePortfolio: OffHoursStrategyMetrics;
+  portfolioDiagnostics: OffHoursPortfolioDiagnostics;
+  windowStart: number;
+  windowEnd: number;
+  tradingDates: string[];
+  warnings: string[];
+  strategyVersion: string;
+  datasetVersion: string | null;
+  completedAt: string;
+}
+
+export interface OffHoursRunRequest {
+  symbols?: string[];
+  days?: number;
+  config?: Partial<OffHoursConfig>;
+  /** 任务内自动回补缺失的 HL 5m bar 与正股日 K；默认 true */
+  backfill?: boolean;
+}
+
+export type OffHoursRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type OffHoursStage = 'queued' | 'stock_backfill' | 'candle_backfill' | 'analysis' | 'completed';
+
+export interface OffHoursRunView {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  status: OffHoursRunStatus;
+  stage: OffHoursStage;
+  progress: number;
+  request: OffHoursRunRequest;
+  result: OffHoursResult | null;
+  warnings: string[];
+  error: string | null;
+}
+
+/** 标的清单与本地数据就绪度，供前端在发起任务前提示。 */
+export interface OffHoursSymbolInfo {
+  symbol: string;
+  ticker: string;
+  quoteCode: string;
+  barCount: number;
+  latestBarTimestamp: number | null;
+  stockDayCount: number;
+  latestTradeDate: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 休市偏离参数优化
+// ---------------------------------------------------------------------------
+
+export type OffHoursOptimizationBudget = 'quick' | 'standard' | 'deep';
+export type OffHoursOptimizationStage =
+  | 'queued'
+  | 'stock_backfill'
+  | 'candle_backfill'
+  | 'preparing'
+  | 'optimizing'
+  | 'stress_testing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+export type OffHoursOptimizationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface OffHoursOptimizationAxis {
+  key: keyof OffHoursConfig;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  integer?: boolean;
+}
+
+export interface OffHoursOptimizationFoldMetric {
+  foldIndex: number;
+  windowStart: number;
+  windowEnd: number;
+  objective: number;
+  totalReturnPct: number;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+  tradeCount: number;
+  winRate: number | null;
+}
+
+export interface OffHoursOptimizationTrial {
+  index: number;
+  params: Partial<Record<keyof OffHoursConfig, number>>;
+  validation: OffHoursOptimizationFoldMetric[];
+  objective: number;
+  totalReturnPct: number;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+  tradeCount: number;
+  winRate: number | null;
+  costStressReturnPct: number | null;
+  durationMs: number;
+}
+
+export interface OffHoursOptimizationSensitivity {
+  key: keyof OffHoursConfig;
+  values: number[];
+  objectives: number[];
+  bestIndex: number;
+  recommendedMin: number;
+  recommendedMax: number;
+}
+
+export interface OffHoursOptimizationResult {
+  mode: 'offhours';
+  bestConfig: OffHoursConfig | null;
+  bestValidation: {
+    objective: number;
+    totalReturnPct: number;
+    sharpe: number | null;
+    maxDrawdownPct: number;
+    tradeCount: number;
+    winRate: number | null;
+  } | null;
+  test: {
+    totalReturnPct: number;
+    sharpe: number | null;
+    maxDrawdownPct: number;
+    tradeCount: number;
+    winRate: number | null;
+  } | null;
+  folds: OffHoursOptimizationFoldMetric[];
+  trials: OffHoursOptimizationTrial[];
+  sensitivity: OffHoursOptimizationSensitivity[];
+  costStress: Array<{ slippageBps: number; totalReturnPct: number; sharpe: number | null; maxDrawdownPct: number; tradeCount: number }>;
+  warnings: string[];
+  recommendationStatus: 'recommended' | 'watch' | 'not_recommended' | 'insufficient_data' | 'failed';
+  strategyVersion: string;
+  datasetVersion: string | null;
+  dataCutoff: number | null;
+  seed: number;
+  completedAt: string;
+}
+
+export interface OffHoursOptimizationRequest {
+  symbols?: string[];
+  days?: number;
+  config?: Partial<OffHoursConfig>;
+  budget?: OffHoursOptimizationBudget;
+  trials?: number;
+  folds?: number;
+  costScenariosBps?: number[];
+  axes?: Array<keyof OffHoursConfig>;
+  seed?: number;
+  backfill?: boolean;
+}
+
+export interface OffHoursOptimizationRunView {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  status: OffHoursOptimizationStatus;
+  stage: OffHoursOptimizationStage;
+  progress: number;
+  request: OffHoursOptimizationRequest;
+  result: OffHoursOptimizationResult | null;
+  warnings: string[];
+  error: string | null;
+}

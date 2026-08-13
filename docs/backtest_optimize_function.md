@@ -4,7 +4,7 @@
 > 核对范围：当前工作树（2026-08-08），实现与测试优先于本文旧计划
 > 目标页面：回测页 →「联合优化」
 > 支持模式：`trade_only`（兼容）与 `joint`（研究 + 交易参数）
-> 当前基线：`lead-lag-research-v8-5m-daily-rolling-score`、`lead-lag-portfolio-v11-5m-daily-score-topk`、`trend-5m-v2`、schema v16、cache namespace `hyperarbitrary.v16`
+> 当前基线：`lead-lag-research-v8-5m-daily-rolling-score`、`lead-lag-portfolio-v11-5m-daily-score-topk`、`trend-5m-v2`、schema v18、cache namespace `hyperarbitrary.v16`
 
 本文不再把已落地代码写成“计划中的接口”。标记约定：✅ 已实现并有测试、⚠️ 已实现但有边界/缺口、⬜ 仅规划。
 

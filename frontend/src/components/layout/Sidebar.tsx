@@ -1,6 +1,6 @@
-import { Activity, BarChart3, Bot, FlaskConical, Gauge, Menu } from 'lucide-react';
+import { Activity, BarChart3, Bot, FlaskConical, Gauge, Menu, MoonStar } from 'lucide-react';
 
-export type AppView = 'markets' | 'research' | 'backtest' | 'paper';
+export type AppView = 'markets' | 'research' | 'backtest' | 'offhours' | 'paper';
 
 interface SidebarProps {
   view: AppView;
@@ -14,6 +14,7 @@ const items: Array<{ id: AppView; label: string; detail: string; icon: typeof Ac
   { id: 'markets', label: 'Markets', detail: '行情与研究池', icon: BarChart3 },
   { id: 'research', label: 'Lead-Lag Lab', detail: '配对发现', icon: FlaskConical },
   { id: 'backtest', label: 'Backtest', detail: '双腿回测', icon: Gauge },
+  { id: 'offhours', label: 'Off-Hours', detail: '休市偏离', icon: MoonStar },
   { id: 'paper', label: 'Paper Trading', detail: '模拟交易', icon: Bot },
 ];
 

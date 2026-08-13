@@ -3,6 +3,13 @@ import { ArrowUpRight, BarChart3, Layers3, Play, ShieldCheck, Wallet, X, Zap } f
 import type {
   MarketRankingItem,
   MarketRankingSnapshot,
+  OffHoursConfig,
+  OffHoursResult,
+  OffHoursRunView,
+  OffHoursSymbolInfo,
+  OffHoursOptimizationRequest,
+  OffHoursOptimizationResult,
+  OffHoursOptimizationRunView,
   PairResearchResult,
   PaperAccountSnapshot,
   PaperEvaluationResult,
@@ -36,6 +43,7 @@ import { Topbar } from './components/layout/Topbar';
 import { money } from './lib/format';
 import { BacktestPage } from './components/backtest/BacktestPage';
 import { MarketsPage } from './components/markets/MarketsPage';
+import { OffHoursPage } from './components/offhours/OffHoursPage';
 import { PairDetailPanel } from './components/pairs/PairDetailPanel';
 import { PairRankingTable } from './components/pairs/PairRankingTable';
 import { PaperPage } from './components/paper/PaperPage';
@@ -57,6 +65,18 @@ import {
   fetchWalkForwardRun,
   fetchLatestWalkForwardRun,
   waitForWalkForward,
+  cancelOffHoursRun,
+  createOffHoursRun,
+  fetchLatestOffHoursRun,
+  fetchOffHoursDefaultConfig,
+  fetchOffHoursRun,
+  fetchOffHoursSymbols,
+  waitForOffHours,
+  cancelOffHoursOptimizationRun,
+  createOffHoursOptimizationRun,
+  fetchLatestOffHoursOptimization,
+  fetchOffHoursOptimizationRun,
+  waitForOffHoursOptimization,
 } from './lib/api';
 
 const DEFAULT_BACKTEST_CONFIG: PortfolioBacktestConfig = {
@@ -77,7 +97,7 @@ const DEFAULT_RESEARCH_CONFIG: Partial<ResearchConfig> = {
   minLagEdge: 0.03,
 };
 
-const PAGE_TITLES: Record<AppView, string> = { markets: 'MARKETS', research: 'LEAD-LAG LAB', backtest: 'BACKTEST', paper: 'PAPER TRADING' };
+const PAGE_TITLES: Record<AppView, string> = { markets: 'MARKETS', research: 'LEAD-LAG LAB', backtest: 'BACKTEST', offhours: 'OFF-HOURS DEVIATION', paper: 'PAPER TRADING' };
 const STAGE_LABELS: Record<string, string> = {
   snapshot: '固定市场快照', readiness: '检查行情', backfill: '采集行情', verify: '复检行情',
   research: '滚动研究', pair_backtests: '回测候选', portfolio_backtest: '组合回测', ranking: '生成评分榜', completed: '已完成',
@@ -86,6 +106,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const STORAGE_NAMESPACE = `${RESULT_CACHE_NAMESPACE}.`;
 const PIPELINE_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}pipelineRunId`;
 const WALK_FORWARD_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}walkForwardRunId`;
+const OFFHOURS_RUN_STORAGE_KEY = `${STORAGE_NAMESPACE}offHoursRunId`;
+const OFFHOURS_OPTIMIZATION_STORAGE_KEY = `${STORAGE_NAMESPACE}offHoursOptimizationRunId`;
 const defaultEndDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
 // 联合优化嵌套折需要接近官方 5m 全窗口；默认用 TOTAL_HISTORY_DAYS，避免 lookback 轴装不进第 0 折。
 const defaultStartDate = new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - TOTAL_HISTORY_DAYS * DAY_MS).toISOString().slice(0, 10);
@@ -129,8 +151,17 @@ export default function App(): ReactElement {
   const [walkUniverseMode, setWalkUniverseMode] = useState<MarketUniverseMode>('daily_candle_notional');
   const [walkFallbackPolicy, setWalkFallbackPolicy] = useState<MarketUniverseFallbackPolicy>('strict');
   const [jointMode, setJointMode] = useState(false);
+  const [offHoursCatalog, setOffHoursCatalog] = useState<OffHoursSymbolInfo[]>([]);
+  const [offHoursConfig, setOffHoursConfig] = useState<OffHoursConfig | null>(null);
+  const [offHoursDays, setOffHoursDays] = useState(TOTAL_HISTORY_DAYS);
+  const [offHoursRun, setOffHoursRun] = useState<OffHoursRunView | null>(null);
+  const [offHoursResult, setOffHoursResult] = useState<OffHoursResult | null>(null);
+  const [offHoursOptimizationRun, setOffHoursOptimizationRun] = useState<OffHoursOptimizationRunView | null>(null);
+  const [offHoursOptimizationResult, setOffHoursOptimizationResult] = useState<OffHoursOptimizationResult | null>(null);
   const walkForwardActive = busy || walkForward?.status === 'queued' || walkForward?.status === 'running';
   const pipelineActive = pipeline?.status === 'queued' || pipeline?.status === 'running';
+  const offHoursActive = offHoursRun?.status === 'queued' || offHoursRun?.status === 'running';
+  const offHoursOptimizationActive = offHoursOptimizationRun?.status === 'queued' || offHoursOptimizationRun?.status === 'running';
 
   useEffect(() => {
     const staleKeys: string[] = [];
@@ -140,6 +171,25 @@ export default function App(): ReactElement {
     }
     for (const key of staleKeys) localStorage.removeItem(key);
   }, []);
+
+  useEffect(() => {
+    if (view !== 'offhours') return;
+    const savedId = localStorage.getItem(OFFHOURS_OPTIMIZATION_STORAGE_KEY);
+    const source = savedId ? fetchOffHoursOptimizationRun(savedId) : fetchLatestOffHoursOptimization();
+    void source.then((run) => {
+      if (!run) return;
+      setOffHoursOptimizationRun(run);
+      if (run.result) setOffHoursOptimizationResult(run.result);
+      if (['queued', 'running'].includes(run.status)) {
+        void waitForOffHoursOptimization(run.id, (next) => {
+          setOffHoursOptimizationRun(next);
+          if (next.result) setOffHoursOptimizationResult(next.result);
+        }).then((final) => {
+          if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `休市参数优化 ${final.status}`);
+        }).finally(() => localStorage.removeItem(OFFHOURS_OPTIMIZATION_STORAGE_KEY));
+      } else if (savedId) localStorage.removeItem(OFFHOURS_OPTIMIZATION_STORAGE_KEY);
+    }).catch(() => { /* 优化结果不是休市页面主流程，静默忽略 */ });
+  }, [view]);
 
   const loadMarkets = async () => {
     try { setError(null); setBusy(true); const snapshot = await fetchMarkets(); setMarkets(snapshot); if (!selectedMarket && snapshot.rankings[0]) setSelectedMarket(snapshot.rankings[0]); }
@@ -348,6 +398,107 @@ export default function App(): ReactElement {
     catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
   };
 
+  // 休市偏离：目录与默认参数只在首次进入该页时拉取，避免每次切 tab 都打接口。
+  useEffect(() => {
+    if (view !== 'offhours' || offHoursCatalog.length) return;
+    void Promise.all([fetchOffHoursSymbols(), fetchOffHoursDefaultConfig()])
+      .then(([catalog, defaults]) => {
+        setOffHoursCatalog(catalog);
+        setOffHoursConfig((current) => current ?? defaults);
+      })
+      .catch((caught) => setError(errorMessage(caught)));
+  }, [view, offHoursCatalog.length]);
+
+  const applyOffHours = (run: OffHoursRunView) => {
+    setOffHoursRun(run);
+    if (run.result) setOffHoursResult(run.result);
+  };
+
+  /**
+   * 恢复历史任务时把表单一并同步回该任务的参数。
+   * 否则控制面板显示默认值、结果区显示另一套口径，两边对不上。
+   */
+  const hydrateOffHoursForm = (run: OffHoursRunView) => {
+    if (run.result) setOffHoursConfig(run.result.config);
+    if (typeof run.request.days === 'number') setOffHoursDays(run.request.days);
+  };
+
+  useEffect(() => {
+    const savedId = localStorage.getItem(OFFHOURS_RUN_STORAGE_KEY);
+    void (async () => {
+      try {
+        const initial = savedId ? await fetchOffHoursRun(savedId) : await fetchLatestOffHoursRun();
+        if (!initial) return;
+        applyOffHours(initial);
+        hydrateOffHoursForm(initial);
+        if (['queued', 'running'].includes(initial.status)) {
+          const final = await waitForOffHours(initial.id, applyOffHours);
+          applyOffHours(final);
+          hydrateOffHoursForm(final);
+        }
+        if (savedId) localStorage.removeItem(OFFHOURS_RUN_STORAGE_KEY);
+      } catch (caught) { console.warn('persisted off-hours run unavailable', caught); }
+    })();
+  }, []);
+
+  const startOffHours = async () => {
+    if (offHoursActive || offHoursOptimizationActive) return;
+    setView('offhours'); setError(null); setOffHoursRun(null);
+    try {
+      const created = await createOffHoursRun({
+        days: offHoursDays,
+        config: offHoursConfig ?? undefined,
+        backfill: true,
+      });
+      localStorage.setItem(OFFHOURS_RUN_STORAGE_KEY, created.id);
+      applyOffHours(created);
+      const final = await waitForOffHours(created.id, applyOffHours);
+      applyOffHours(final);
+      if (final.status === 'failed' || final.status === 'cancelled') setError(final.error ?? `休市偏离任务 ${final.status}`);
+      localStorage.removeItem(OFFHOURS_RUN_STORAGE_KEY);
+    } catch (caught) { setError(errorMessage(caught)); }
+  };
+
+  const stopOffHours = async () => {
+    if (!offHoursRun || !offHoursActive) return;
+    try {
+      await cancelOffHoursRun(offHoursRun.id);
+      applyOffHours(await fetchOffHoursRun(offHoursRun.id));
+    } catch (caught) { setError(errorMessage(caught)); }
+  };
+
+  const applyOffHoursOptimization = (run: OffHoursOptimizationRunView) => {
+    setOffHoursOptimizationRun(run);
+    if (run.result) setOffHoursOptimizationResult(run.result);
+  };
+
+  const startOffHoursOptimization = async (request: OffHoursOptimizationRequest) => {
+    if (offHoursOptimizationActive || offHoursActive) return;
+    setView('offhours'); setError(null); setOffHoursOptimizationResult(null);
+    try {
+      const created = await createOffHoursOptimizationRun(request);
+      localStorage.setItem(OFFHOURS_OPTIMIZATION_STORAGE_KEY, created.id);
+      applyOffHoursOptimization(created);
+      const final = await waitForOffHoursOptimization(created.id, applyOffHoursOptimization);
+      applyOffHoursOptimization(final);
+      if (['failed', 'cancelled'].includes(final.status)) setError(final.error ?? `休市参数优化 ${final.status}`);
+      localStorage.removeItem(OFFHOURS_OPTIMIZATION_STORAGE_KEY);
+    } catch (caught) { setError(errorMessage(caught)); }
+  };
+
+  const stopOffHoursOptimization = async () => {
+    if (!offHoursOptimizationRun || !offHoursOptimizationActive) return;
+    try {
+      await cancelOffHoursOptimizationRun(offHoursOptimizationRun.id);
+      applyOffHoursOptimization(await fetchOffHoursOptimizationRun(offHoursOptimizationRun.id));
+    } catch (caught) { setError(errorMessage(caught)); }
+  };
+
+  const applyRecommendedOffHoursConfig = (config: OffHoursConfig) => {
+    setOffHoursConfig(config);
+    setOffHoursResult(null);
+  };
+
   const pipelineButtonLabel = pipelineActive && pipeline ? `${STAGE_LABELS[pipeline.stage] ?? '执行中'} ${Math.round(pipeline.progress * 100)}%` : 'RUN PIPELINE';
   const renderPipelineStatus = () => pipeline ? <div className="flex items-center gap-2 px-3 py-2 border border-primary/25 bg-primary/5 rounded-lg text-[11px] font-mono text-muted"><span className="text-primary">{STAGE_LABELS[pipeline.stage] ?? pipeline.stage}</span><b className="text-ink">{Math.round(pipeline.progress * 100)}%</b><span>{pipeline.symbols.length} symbols · ready {pipeline.readiness?.symbols.filter((item) => item.enoughBars && item.fresh).length ?? '—'}</span>{pipelineActive && <button className="ml-auto inline-flex items-center gap-1 text-button" onClick={() => void stopPipeline()}><X size={12} /> CANCEL</button>}</div> : null;
   const renderReadiness = () => {
@@ -365,7 +516,13 @@ export default function App(): ReactElement {
         <button type="button" role="tab" aria-selected={jointMode} className={jointMode ? 'selected' : ''} onClick={() => setJointMode(true)}>联合优化</button>
       </div>
     </div>;
-    if (view === 'paper') { const account = paper?.account ?? null; return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline"><span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Play size={13} className="text-muted-soft" /> SCHEDULER <b className="text-ink font-semibold">{paper?.schedulerEnabled ? 'ON' : 'OFF'}</b></span>{account ? <button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleEvaluatePaper()} disabled={busy}><Play size={15} /> {busy ? 'EVALUATING…' : 'RUN EVALUATION'}</button> : <label className="inline-flex items-center gap-1 px-2 border border-hairline bg-surface-card text-muted text-[11px] font-mono rounded-lg"><span>$</span><input type="number" min={1000} step={1000} value={paperCapital} onChange={(event) => setPaperCapital(Number(event.target.value))} className="w-20 border-0 outline-0 bg-transparent text-ink text-[11px] font-mono" /><button className="inline-flex items-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleCreatePaperAccount(paperCapital)} disabled={busy}><Wallet size={15} /> CREATE ACCOUNT</button></label>}</div>; }
+    if (view === 'offhours') return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline">
+      <span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Layers3 size={13} className="text-muted-soft" /> SYMBOLS <b className="text-ink font-semibold">{offHoursCatalog.length > 0 ? offHoursCatalog.length : offHoursResult?.symbols.length ?? '—'}</b></span>
+      <span className="inline-flex items-center gap-1.5 text-primary font-medium text-[10px] font-mono tracking-wider whitespace-nowrap max-[820px]:hidden"><ShieldCheck size={13} /> SESSIONS <b className="font-semibold">{offHoursResult?.equity.length ?? '—'}</b></span>
+      <span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap max-[820px]:hidden"><ArrowUpRight size={13} className="text-muted-soft" /> NET PNL <b className="text-ink font-semibold">{offHoursResult ? money(offHoursResult.portfolio.totalPnl, 0) : '—'}</b></span>
+    </div>;
+    if (view === 'paper') { const account = paper?.account ?? null; return <div className="flex items-center justify-end gap-4 min-w-0 ml-auto pl-5 border-l border-hairline">
+      <span className="inline-flex items-center gap-1.5 text-muted font-medium text-[10px] font-mono tracking-wider whitespace-nowrap"><Play size={13} className="text-muted-soft" /> SCHEDULER <b className="text-ink font-semibold">{paper?.schedulerEnabled ? 'ON' : 'OFF'}</b></span>{account ? <button className="inline-flex items-center justify-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleEvaluatePaper()} disabled={busy}><Play size={15} /> {busy ? 'EVALUATING…' : 'RUN EVALUATION'}</button> : <label className="inline-flex items-center gap-1 px-2 border border-hairline bg-surface-card text-muted text-[11px] font-mono rounded-lg"><span>$</span><input type="number" min={1000} step={1000} value={paperCapital} onChange={(event) => setPaperCapital(Number(event.target.value))} className="w-20 border-0 outline-0 bg-transparent text-ink text-[11px] font-mono" /><button className="inline-flex items-center gap-1.5 min-h-[35px] px-4 border-0 bg-primary text-on-primary font-semibold text-[11px] font-mono cursor-pointer rounded-lg disabled:opacity-45" onClick={() => void handleCreatePaperAccount(paperCapital)} disabled={busy}><Wallet size={15} /> CREATE ACCOUNT</button></label>}</div>; }
     return null;
   };
 
@@ -386,9 +543,12 @@ export default function App(): ReactElement {
   const renderView = () => {
     if (view === 'markets') return <MarketsPage snapshot={markets} selected={selectedMarket?.symbol ?? null} onSelect={setSelectedMarket} onClearSelection={() => setSelectedMarket(null)} />;
     if (view === 'backtest') return <BacktestPage result={backtest} run={walkForward} config={backtestConfig} researchConfig={researchConfig} onConfigChange={setBacktestConfig} onResearchConfigChange={setResearchConfig} startDate={walkStartDate} endDate={walkEndDate} topPairsPerDay={walkTopPairs} marketUniverseMode={walkUniverseMode} fallbackPolicy={walkFallbackPolicy} onStart={startWalkForward} onCancel={() => void stopWalkForward()} onStartDateChange={setWalkStartDate} onEndDateChange={setWalkEndDate} onTopPairsChange={setWalkTopPairs} onUniverseModeChange={setWalkUniverseMode} onFallbackPolicyChange={setWalkFallbackPolicy} busy={walkForwardActive} jointMode={jointMode} onJointApply={(r, b) => void applyJointAsync(r, b, false)} onJointApplyAndWalkForward={(r, b) => void applyJointAsync(r, b, true)} />;
+    if (view === 'offhours') return offHoursConfig
+      ? <OffHoursPage catalog={offHoursCatalog} result={offHoursResult} run={offHoursRun} config={offHoursConfig} days={offHoursDays} busy={offHoursActive} onConfigChange={setOffHoursConfig} onDaysChange={setOffHoursDays} onRun={() => void startOffHours()} onCancel={() => void stopOffHours()} optimizationRun={offHoursOptimizationRun} optimizationResult={offHoursOptimizationResult} optimizationBusy={offHoursOptimizationActive} onStartOptimization={(request) => void startOffHoursOptimization(request)} onCancelOptimization={() => void stopOffHoursOptimization()} onApplyOptimization={applyRecommendedOffHoursConfig} />
+      : <div className="empty-state mt-10">加载休市偏离标的与默认参数…</div>;
     if (view === 'paper') return <PaperPage snapshot={paper} lastRun={lastPaperRun} busy={busy} onCreate={(capital) => void handleCreatePaperAccount(capital)} onEvaluate={() => void handleEvaluatePaper()} onClosePosition={(key) => void handleClosePaperPosition(key)} />;
     return renderResearch();
   };
 
-  return <div className="min-h-screen min-[1120px]:h-screen min-[1120px]:min-h-0"><Sidebar view={view} open={sidebarOpen} onChange={setView} onClose={() => setSidebarOpen(false)} onOpen={() => setSidebarOpen(true)} /><div className="min-h-screen ml-[52px] max-[820px]:ml-0 min-[1120px]:h-screen min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col"><Topbar title={PAGE_TITLES[view]}>{renderHeader()}</Topbar><div className="max-w-[1660px] mx-auto w-full min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col">{error && <div className="flex items-center justify-between gap-3 mt-4 mx-8 px-3 py-2.5 border border-accent-rose/40 bg-accent-rose/9 text-[#f2a0a0] text-[11px] rounded-lg"><span>{error}</span><button className="border-0 bg-transparent text-inherit cursor-pointer text-lg" onClick={() => setError(null)}>×</button></div>}{renderView()}</div></div></div>;
+  return <div className="min-h-screen min-[1120px]:h-screen min-[1120px]:min-h-0"><Sidebar view={view} open={sidebarOpen} onChange={setView} onClose={() => setSidebarOpen(false)} onOpen={() => setSidebarOpen(true)} /><div className="min-h-screen ml-[52px] max-[820px]:ml-0 min-[1120px]:h-full min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col"><Topbar title={PAGE_TITLES[view]}>{renderHeader()}</Topbar><div className="max-w-[1660px] mx-auto w-full min-[1120px]:flex-1 min-[1120px]:min-h-0 min-[1120px]:flex min-[1120px]:flex-col min-[1120px]:overflow-hidden">{error && <div className="flex items-center justify-between gap-3 mt-4 mx-8 px-3 py-2.5 border border-accent-rose/40 bg-accent-rose/9 text-[#f2a0a0] text-[11px] rounded-lg shrink-0"><span>{error}</span><button className="border-0 bg-transparent text-inherit cursor-pointer text-lg" onClick={() => setError(null)}>×</button></div>}{renderView()}</div></div></div>;
 }

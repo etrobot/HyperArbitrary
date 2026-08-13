@@ -2,7 +2,7 @@
  * schema 变更后必须递增。`CREATE TABLE IF NOT EXISTS` 不会修改已存在的表，
  * 所以版本号是唯一能发现"本地库结构过期"的手段。
  */
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 18;
 
 export const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS schema_meta (
@@ -470,4 +470,58 @@ CREATE TABLE IF NOT EXISTS optimization_research_candidates (
   );
   CREATE INDEX IF NOT EXISTS walk_forward_events_lookup_idx
     ON walk_forward_backtest_events(run_id, created_at);
+
+  -- 正股日 K（腾讯美股接口）。按美东交易日存，不做 UTC 对齐：休市段的边界由
+  -- 交易日 + 美东时钟决定，和 Hyperliquid 的 UTC 日 K 是两套口径，必须分表。
+  CREATE TABLE IF NOT EXISTS stock_daily_candles (
+    ticker TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    open REAL NOT NULL,
+    close REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    volume REAL NOT NULL,
+    quote_code TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'qq-usfqkline',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (ticker, trade_date)
+  );
+  CREATE INDEX IF NOT EXISTS stock_daily_candles_date_idx
+    ON stock_daily_candles(trade_date, ticker);
+
+  -- 休市偏离研究 / 回测任务
+  CREATE TABLE IF NOT EXISTS offhours_runs (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'queued',
+    progress REAL NOT NULL DEFAULT 0,
+    request_json TEXT NOT NULL,
+    result_json TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    strategy_version TEXT,
+    dataset_version TEXT
+  );
+  CREATE INDEX IF NOT EXISTS offhours_runs_status_idx
+    ON offhours_runs(status, created_at DESC);
+
+  -- 休市偏离参数优化任务；与单次分析任务分表，避免推荐结果覆盖回测结果。
+  CREATE TABLE IF NOT EXISTS offhours_optimization_runs (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'queued',
+    progress REAL NOT NULL DEFAULT 0,
+    request_json TEXT NOT NULL,
+    result_json TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    strategy_version TEXT,
+    dataset_version TEXT
+  );
+  CREATE INDEX IF NOT EXISTS offhours_optimization_runs_status_idx
+    ON offhours_optimization_runs(status, created_at DESC);
 `;

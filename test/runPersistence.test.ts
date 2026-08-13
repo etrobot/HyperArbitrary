@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { DatabaseClient } from '../backend/src/db/client.js';
+import { SCHEMA_VERSION } from '../backend/src/db/schema.js';
 import { BacktestRunTaskRepository, ResearchRunTaskRepository } from '../backend/src/repositories/runs.js';
 
 test('研究和回测完成结果写入 SQLite，服务重启后 latest 仍可读取', () => {
@@ -58,7 +59,10 @@ test('旧 schema 明确拒绝启动，不做开发期兼容迁移', () => {
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '14');
     `);
     oldDatabase.close();
-    assert.throws(() => new DatabaseClient(path), /当前代码需要 16.*不提供向后兼容迁移/);
+    assert.throws(
+      () => new DatabaseClient(path),
+      new RegExp(`当前代码需要 ${SCHEMA_VERSION}.*不提供向后兼容迁移`),
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

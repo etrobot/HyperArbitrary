@@ -9,6 +9,11 @@ Hyperliquid 市场快照
   -> 双腿配对交易回测
   -> 模拟交易（Paper Trading）
   -> 参数寻优
+
+Hyperliquid 股票代币（HIP-3 `xyz:`）
+  -> 美股休市段切分
+  -> 对正股收盘价的偏离与波动率统计
+  -> 核心仓 + 动态对冲的双向策略回测
 ```
 
 这是独立于 `usArbitrary` 和 `open-alpha-arena` 的项目。它复用 `usArbitrary` 的研究终端视觉风格和回测设计，但不共享两个项目的数据库、账户或交易状态。
@@ -24,6 +29,7 @@ Hyperliquid 市场快照
 - 在 Top 50 中研究 `C(N,2)` 个无序组合，扫描正负 lag 后推断 leader/follower，并为所有具备共同样本的组合输出连续评分排行。
 - 使用严格 as-of 市场池和 walk-forward selection 进行双腿配对交易回测。
 - 模拟交易（Paper Trading）：每根已收盘 5m bar 自动评估冲击信号，按实时 `impactPxs` 模拟成交；funding 仍只在 UTC 整点逐小时计提。
+- 休市偏离（Off-Hours Deviation）：按美东交易日历切出美股休市段，统计 Hyperliquid 股票代币对正股收盘价的偏离路径与波动率，并回测「核心仓 + 动态对冲」的双向策略，同时给出完全不对冲的影子对照。
 
 ## 技术栈
 
@@ -64,11 +70,31 @@ npm run backfill                    # 回补当前 5m 可用窗口（默认 17 �
 npm run backfill -- BTC ETH         # 只回补指定合约（默认 17 天）
 npm run backfill -- --days 7        # 整个研究池回补 7 天
 npm run backfill:daily              # 为全部已知市场单独回补日 K（默认 17 天）
+npm run backfill:stocks             # 回补休市偏离用的正股日 K（腾讯美股接口，默认 90 根）
+npm run backfill:stocks -- NVDA TSLA --days 320
 ```
 
 正式数据回补、研究和回测均使用异步 runs API。回补通过 `POST /api/data/backfill/runs` 创建任务，研究通过 `POST /api/research/runs`，回测通过 `POST /api/backtest/runs`；调用方轮询对应任务资源获取进度和结果。研究和回测启动前会检查每个标的已收盘 bar 数量与最新 bar 新鲜度，`backfill:false` 会严格跳过采集；回补后仍不达标时返回带逐标的 readiness 明细的 422。旧同步接口不做兼容，必要时可清理旧任务结果并重新采集数据。
 
 研究和回测任务会把请求配置、版本信息、进度、状态以及完整结果 JSON 持久化到 `data/hyperarbitrary.db`。服务或浏览器重启后，可通过 `GET /api/research/runs/latest` 与 `GET /api/backtest/runs/latest` 读取最近一次已完成结果；前端启动时会自动恢复这两类结果。动态 walk-forward 回测同样从 `GET /api/walk-forward-backtest/runs/latest` 恢复最近任务和已完成结果。运行中、失败或结果不完整的任务不会覆盖最近一次可恢复的成功结果。
+
+## 休市偏离（Off-Hours Deviation）
+
+Hyperliquid 的 HIP-3 股票代币 24/7 交易，正股每天只交易 6.5 小时。收盘后正股价格被冻结在收盘价上，代币仍在动——这一页把两者的偏离量化出来，并回测能否交易它。
+
+数据链路：正股日 K（腾讯美股 `usfqkline`）提供参照收盘价与交易日历，Hyperliquid 5m bar 提供休市期间的价格路径，`funding_rates` 提供逐小时资金费。交易日历直接由日 K 里出现过的日期推出，假日与周末自动合并成一段长休市。
+
+交易窗口可按美东时间自定义起止参数（5 分钟粒度），起点属于前一交易日、终点属于下一交易日，因此可覆盖任意盘后与盘前区间。界面保留 `full`（16:00 → 次日 09:30 ET）与 `core_night`（20:00 → 次日 04:00 ET）两个快捷预设；盘前盘后正股仍在交易，此时的偏离未必是错价。
+
+每段都过一道参照价护栏：HL 在收盘时刻的价格必须贴合正股收盘价（默认 2% 以内），否则判定为复权错配或数据异常，整段排除。护栏取 15:55–16:00 那根已收线的 bar，而不是横跨收盘钟声的那根——财报常在 16:00–16:05 落地，用后者会把正常的盘后跳空误判成错配。
+
+31 个标的只作为候选池：每根 5m bar 按扣除退出阈值和往返成本后的绝对偏离边际做截面评分，只选择 Top-N 建仓，并共享账户级毛名义敞口预算。持仓有独立止盈、止损和最长持有周期；仍未退出的仓位在配置窗口结束时兜底强平。价格每反向移动一个步长加一层对冲、正向移动则减对冲；同一套入场信号还会跑一遍完全不对冲的影子组合。
+
+标的是一张写死的美股大盘股映射表（31 个，`shared/constants.ts` 的 `OFFHOURS_SYMBOL_MAP`）；`xyz:GOLD` / `xyz:JP225` / `xyz:CXMT` 这类没有美股对应或非美股时段的代币不在其列。
+
+API：`GET /api/offhours/symbols` 给出标的清单与本地数据就绪度，`POST /api/offhours/runs` 创建异步任务（会先自动回补正股日 K 与 5m 行情），`GET /api/offhours/runs/latest` 恢复最近一次完成结果。
+
+**样本限制**：官方 `candleSnapshot` 只保留最近 5000 根 5m bar，因此可回测的休市段只有约 13–15 个。结果里会带显式警告，不要把它当作统计显著的结论。详见 `docs/STRATEGY.md` 第 10 节。
 
 ## 目录结构
 
@@ -77,10 +103,11 @@ backend/src/
   api/                 HTTP API
   backtest/            回测、绩效、趋势和寻优
   db/                  SQLite 客户端与 schema
+  offhours/            休市日历、偏离统计与核心仓+对冲策略
   repositories/        数据访问层
-  services/            Hyperliquid、数据采集和模拟交易
+  services/            Hyperliquid、正股行情、数据采集和模拟交易
 frontend/src/
-  components/          市场、配对、回测和模拟交易界面
+  components/          市场、配对、回测、休市偏离和模拟交易界面
 shared/                前后端共享类型与常量
 data/                  本地行情和运行结果数据库
 scripts/               历史回补与快照任务
@@ -127,6 +154,8 @@ Lead-Lag 候选规模是 `C(N,2)`；每个组合内部扫描两个方向，因�
 - 研究：`lead-lag-research-v8-5m-daily-rolling-score`
 - 组合回测：`lead-lag-portfolio-v11-5m-daily-score-topk`
 - 趋势：`trend-5m-v2`
-- 数据库 schema：v15
+- 数据库 schema：v18
 
 实现与验收细节见 [策略说明](docs/STRATEGY.md)、[数据模型](docs/DATA_MODEL.md) 和 [研究与回测参数联合优化](docs/backtest_optimize_function.md)。正式入口均为异步 runs API，任务结果包含 cutoff、数据集版本、策略版本、特征引擎版本和趋势配置版本；当前开发命名空间为 `hyperarbitrary.v16`，旧命名空间/旧策略结果不会恢复或命中。
+
+休市策略页面还提供独立的参数优化闭环：`POST /api/offhours/optimization/runs` 按 `quick / standard / deep` 预算在时间验证折上搜索开仓/平仓偏离、截面 Top-N、组合毛敞口、止盈止损、最长持有和动态对冲参数；最后一段只作样本外测试，并输出 0 / 2 / 5 bps 成本压力、逐轴敏感度和推荐配置。优化任务与普通休市分析分开持久化，可取消、超时失败，页面刷新后会恢复运行状态；应用推荐配置后需点击 RUN ANALYSIS 重新生成正式结果。

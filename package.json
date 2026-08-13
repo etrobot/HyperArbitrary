@@ -20,6 +20,7 @@
     "test": "tsx --test \"test/*.test.ts\" && npm run typecheck",
     "backfill": "tsx scripts/backfill.ts",
     "backfill:daily": "tsx scripts/backfillDaily.ts",
+    "backfill:stocks": "tsx scripts/backfillStocks.ts",
     "snapshot": "tsx scripts/snapshot.ts",
     "verify:asset-ctx": "tsx scripts/verifyAssetCtxArchive.ts"
   },

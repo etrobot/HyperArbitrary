@@ -14,10 +14,20 @@ export function createDataRouter(
   const router = Router();
 
   // 首页详情面板使用的轻量 5m K 线查询；只读本地已回补数据，不在点击时触发长时间回补。
+  // 支持两种取窗方式：`hours` 从当前时间往回取，`start`/`end` 取指定历史区间
+  // （休市偏离页需要回看某一个具体的休市段，不能只按"最近 N 小时"取）。
   router.get('/candles', (request, response, next) => {
     try {
       const symbol = typeof request.query.symbol === 'string' ? request.query.symbol.trim() : '';
       if (!symbol) return response.status(400).json({ detail: '缺少 symbol 参数' });
+      const start = Number(request.query.start);
+      const end = Number(request.query.end);
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        if (end <= start) return response.status(400).json({ detail: 'end 必须大于 start' });
+        const maxSpan = 30 * 24 * HOUR;
+        if (end - start > maxSpan) return response.status(400).json({ detail: '查询区间不能超过 30 天' });
+        return response.json(history.candles([symbol], start, end));
+      }
       const requestedHours = Number(request.query.hours ?? 72);
       const hours = Number.isFinite(requestedHours) ? Math.min(240, Math.max(24, Math.trunc(requestedHours))) : 72;
       const endTime = Date.now();

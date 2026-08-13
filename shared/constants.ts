@@ -206,3 +206,129 @@ export const SCREENING_PERMUTATIONS = 30;
 export const JOINT_OPTIMIZATION_TIMEOUT_MS = 45 * 60 * 1000;
 /** 交易-only 优化 wall-clock 超时 */
 export const TRADE_OPTIMIZATION_TIMEOUT_MS = 20 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// 休市偏离（Hyperliquid 股票代币 vs 美股收盘价）
+// ---------------------------------------------------------------------------
+
+export const OFFHOURS_STRATEGY_VERSION = 'offhours-deviation-v4-cross-sectional-portfolio';
+/** 休市参数优化结果版本；旧优化结果不能套用到新状态机。 */
+export const OFFHOURS_OPTIMIZATION_VERSION = 'offhours-optimization-v1-rolling-portfolio';
+/** 休市优化 wall-clock 超时（毫秒）。 */
+export const OFFHOURS_OPTIMIZATION_TIMEOUT_MS = 20 * 60 * 1000;
+
+/** 休市优化预算档位：候选配置数 / 验证折数。 */
+export const OFFHOURS_OPTIMIZATION_BUDGETS = {
+  quick: { trials: 24, folds: 2 },
+  standard: { trials: 60, folds: 3 },
+  deep: { trials: 140, folds: 4 },
+} as const;
+
+/** 腾讯美股日 K 接口；`_var` 前缀由客户端剥离。 */
+export const STOCK_DAILY_KLINE_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/usfqkline/get';
+/** 该接口一次最多返回的日 K 根数，超过按最大值截断。 */
+export const STOCK_DAILY_KLINE_MAX_ROWS = 640;
+/** 正股日 K 默认回补天数：覆盖 5m 可用窗口并留出交易日历余量。 */
+export const DEFAULT_STOCK_BACKFILL_DAYS = 90;
+
+/** 美股常规时段（美东时间）。 */
+export const US_REGULAR_CLOSE_ET = { hour: 16, minute: 0 } as const;
+
+/** 休市策略默认交易窗口（美东时间）：收盘后到下一交易日开盘前。 */
+export const DEFAULT_OFFHOURS_WINDOW_START_ET = '16:00';
+export const DEFAULT_OFFHOURS_WINDOW_END_ET = '09:30';
+
+/** 常用窗口快捷预设；实际计算始终使用可编辑的起止时间。 */
+export const OFFHOURS_WINDOW_PRESETS = {
+  full: { startEt: DEFAULT_OFFHOURS_WINDOW_START_ET, endEt: DEFAULT_OFFHOURS_WINDOW_END_ET },
+  core_night: { startEt: '20:00', endEt: '04:00' },
+} as const;
+
+/** 参照价来源：正股收盘价（伪代码口径）或 HL 自身在收盘时刻的价格。 */
+export const OFFHOURS_REFERENCE_MODES = ['stock_close', 'hl_session_close'] as const;
+
+/** 触发核心仓的偏离幅度 */
+export const DEFAULT_OFFHOURS_ENTRY_DEVIATION = 0.05;
+/** 回到参照价附近即全平 */
+export const DEFAULT_OFFHOURS_EXIT_DEVIATION = 0.01;
+/** 每次价格移动多少触发一次对冲 */
+export const DEFAULT_OFFHOURS_HEDGE_STEP = 0.02;
+/** 单次对冲的规模，占核心仓比例 */
+export const DEFAULT_OFFHOURS_HEDGE_FRACTION = 0.2;
+/** 对冲仓最多覆盖核心仓多少 */
+export const DEFAULT_OFFHOURS_MAX_HEDGE_RATIO = 0.8;
+/** 核心仓最大名义价值 */
+export const DEFAULT_OFFHOURS_MAX_CORE_NOTIONAL = 10_000;
+/** 单标的总名义敞口上限（核心 + 对冲） */
+export const DEFAULT_OFFHOURS_MAX_NOTIONAL = 15_000;
+/** 截面策略最多同时持有的标的数。 */
+export const DEFAULT_OFFHOURS_MAX_POSITIONS = 5;
+/** 组合预留毛名义敞口上限，占初始资金比例。 */
+export const DEFAULT_OFFHOURS_GROSS_NOTIONAL_PCT = 1;
+/** 核心仓方向收益达到该值止盈。 */
+export const DEFAULT_OFFHOURS_TAKE_PROFIT = 0.02;
+/** 核心仓方向收益跌到该值止损。 */
+export const DEFAULT_OFFHOURS_STOP_LOSS = 0.015;
+/** 最长持有 4 小时（5m bars）。 */
+export const DEFAULT_OFFHOURS_MAX_HOLD_BARS = 48;
+/** 手续费 + 滑点 + funding 之外还要求的安全边际 */
+export const DEFAULT_OFFHOURS_MIN_EXPECTED_EDGE = 0.003;
+/** funding 绝对值超过该值不开新仓（Hyperliquid 按小时计） */
+export const DEFAULT_OFFHOURS_MAX_FUNDING = 0.001;
+/** 单根 5m bar 的名义成交额下限，作为盘口深度的历史代理 */
+export const DEFAULT_OFFHOURS_MIN_BAR_NOTIONAL = 5_000;
+/** 回测默认滑点（bp），代偿历史数据里不可复原的盘口深度与 spread 过滤 */
+export const DEFAULT_OFFHOURS_SLIPPAGE_BPS = 5;
+export const DEFAULT_OFFHOURS_INITIAL_CAPITAL = 100_000;
+
+/**
+ * HL 收盘时刻价格与正股收盘价的最大允许偏差。超过则判定为复权错配或数据异常，
+ * 该休市段整体排除，不进入统计与回测。
+ */
+export const OFFHOURS_REFERENCE_MISMATCH_LIMIT = 0.02;
+/** 一个休市段至少需要的 5m bar 覆盖率，不足则排除。 */
+export const OFFHOURS_MIN_SESSION_COVERAGE = 0.8;
+
+/**
+ * 参与休市偏离研究的 Hyperliquid 股票代币 → 腾讯美股代码。
+ * 逐个验证过：接口可解析、且本地 5m bar 充足。
+ * GOLD / EUR / JP225 / SP500 等非美股标的与 CXMT / ZHIPU 等未上市标的不在此列。
+ */
+export const OFFHOURS_SYMBOL_MAP: Readonly<Record<string, string>> = {
+  'xyz:NVDA': 'usNVDA.OQ',
+  'xyz:TSLA': 'usTSLA.OQ',
+  'xyz:AAPL': 'usAAPL.OQ',
+  'xyz:MSFT': 'usMSFT.OQ',
+  'xyz:META': 'usMETA.OQ',
+  'xyz:GOOGL': 'usGOOGL.OQ',
+  'xyz:AMZN': 'usAMZN.OQ',
+  'xyz:AMD': 'usAMD.OQ',
+  'xyz:INTC': 'usINTC.OQ',
+  'xyz:MU': 'usMU.OQ',
+  'xyz:MRVL': 'usMRVL.OQ',
+  'xyz:WDC': 'usWDC.OQ',
+  'xyz:SNDK': 'usSNDK.OQ',
+  'xyz:LITE': 'usLITE.OQ',
+  'xyz:PLTR': 'usPLTR.OQ',
+  'xyz:NFLX': 'usNFLX.OQ',
+  'xyz:COIN': 'usCOIN.OQ',
+  'xyz:HOOD': 'usHOOD.OQ',
+  'xyz:MSTR': 'usMSTR.OQ',
+  'xyz:CRWV': 'usCRWV.OQ',
+  'xyz:NBIS': 'usNBIS.OQ',
+  'xyz:ORCL': 'usORCL.N',
+  'xyz:LLY': 'usLLY.N',
+  'xyz:TSM': 'usTSM.N',
+  'xyz:IBM': 'usIBM.N',
+  'xyz:CRCL': 'usCRCL.N',
+  'xyz:DELL': 'usDELL.N',
+  'xyz:NOW': 'usNOW.N',
+  'xyz:BABA': 'usBABA.N',
+  'xyz:HIMS': 'usHIMS.N',
+  'xyz:BE': 'usBE.N',
+};
+
+/** 休市偏离固定标的池：与 OFFHOURS_SYMBOL_MAP 一致，任务始终跑全表。 */
+export const DEFAULT_OFFHOURS_SYMBOLS = Object.keys(OFFHOURS_SYMBOL_MAP).sort() as ReadonlyArray<
+  keyof typeof OFFHOURS_SYMBOL_MAP & string
+>;
